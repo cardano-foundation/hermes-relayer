@@ -1910,6 +1910,9 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                             ) {
                                 Ok(reply) => self.enqueue_pending_tx(reply, od),
                                 Err(error) => {
+                                    if error.is_retryable_preparation() {
+                                        unprocessed.push_back(od);
+                                    }
                                     unprocessed.extend(operations);
                                     return Err((unprocessed, error));
                                 }
@@ -1944,6 +1947,9 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             match self.relay_from_operational_data::<relay_sender::AsyncSender>(od.clone()) {
                 Ok(reply) => self.enqueue_pending_tx(reply, od),
                 Err(error) => {
+                    if error.is_retryable_preparation() {
+                        unprocessed.push_back(od);
+                    }
                     unprocessed.extend(ready);
                     return Err((unprocessed, error));
                 }
@@ -1973,9 +1979,9 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     /// performs the relaying of packets corresponding to those
     /// operational data items to both the source and destination chains.
     ///
-    /// Any operational data items that do not get successfully relayed are
-    /// dropped. Subsequent pending operational data items that went unprocessed
-    /// are queued up again for re-submission.
+    /// Read-only preparation failures retain the current item for another attempt.
+    /// Submission failures keep their existing reconciliation behavior. Later
+    /// unprocessed items are always queued again.
     pub fn execute_schedule(&mut self) -> Result<(), LinkError> {
         let source_error = if self.independent_source_submission {
             self.poll_source_submission().err()

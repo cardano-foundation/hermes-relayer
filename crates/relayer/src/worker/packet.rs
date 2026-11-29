@@ -685,7 +685,14 @@ pub(crate) fn handle_execute_schedule<ChainA: ChainHandle, ChainB: ChainHandle>(
         if e.is_expired_or_frozen_error() {
             TaskError::Fatal(RunError::link(e).into())
         } else {
-            error!("will retry: schedule execution encountered error: {}", e,);
+            if e.is_retryable_preparation() {
+                warn!(
+                    "packet preparation failed, retaining queued work for retry: {}",
+                    e
+                );
+            } else {
+                error!("schedule execution encountered error: {}", e);
+            }
             TaskError::Ignore(RunError::link(e).into())
         }
     })?;
