@@ -1,20 +1,11 @@
-//! This test ensures that the `RelayPath::execute_schedule` method does not
-//! drop any scheduled `OperationalData` when events associated with a prior
-//! piece of operational data fails to send. Subsequent pieces of operational
-//! data that were scheduled should be re-queued and not dropped.
-//!
-//! In order to test this behavior, the test manually relays a batch (i.e. at least
-//! 2) IBC transfers from chain A to chain B. Chain B is then shut down in order to
-//! force the batch of messages (in the form of their associated pieces of operational
-//! data) to be queued up again for re-submission.
-//!
-//! It is expected that the first message of the batch gets dropped (i.e. it is not
-//! later found in the pending queue), but all of the subsequent messages should
-//! exist in the pending queue.
+//! A destination outage during transaction preparation must retain every queued
+//! operation, including the current one. This test queues transfers and shuts
+//! down the destination before execution so its client-state query fails.
 
 use ibc_test_framework::prelude::*;
 use ibc_test_framework::util::random::random_u128_range;
 
+use ibc_relayer::link::error::LinkErrorDetail;
 use ibc_relayer::link::{Link, LinkParameters};
 
 /// The number of messages to be sent in a batch contained in a piece of operational data.
@@ -83,14 +74,19 @@ impl BinaryChannelTest for ExecuteScheduleTest {
 
         chains.node_b.value().kill()?;
 
-        // With chain B inactive, if we attempt to send the batch of messages, we expect to see
-        // `BATCH_SIZE` - 1 messages in the batch since the initial event should have failed to
-        // be relayed and was thus dropped. The subsequent messages in the batch should have all
-        // been re-added to the pending queue.
-        match relay_path_a_to_b.execute_schedule() {
-            Ok(_) => panic!("Expected an error when relaying tx from A to B"),
-            Err(_) => assert_eq!(relay_path_a_to_b.dst_operational_data.len(), BATCH_SIZE - 1),
-        }
+        // The destination is offline before preparation, so no submission has
+        // been attempted. Keep the current operation as well as the later ones.
+        let error = relay_path_a_to_b
+            .execute_schedule()
+            .expect_err("Expected a preparation error with chain B offline");
+        assert!(
+            matches!(
+                error.detail(),
+                LinkErrorDetail::Query(query) if query.chain_id == chains.handle_b().id()
+            ),
+            "Expected a client-state query failure, got: {error}"
+        );
+        assert_eq!(relay_path_a_to_b.dst_operational_data.len(), BATCH_SIZE);
 
         Ok(())
     }
