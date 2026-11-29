@@ -180,3 +180,18 @@ impl HasExpiredOrFrozenError for LinkError {
         self.detail().is_expired_error()
     }
 }
+
+impl LinkError {
+    /// These errors come from reads, not from a transaction submission.
+    pub(crate) fn is_retryable_preparation(&self) -> bool {
+        match self.detail() {
+            LinkErrorDetail::Query(_) => true,
+            LinkErrorDetail::Client(error) => matches!(
+                &error.source,
+                crate::foreign_client::ForeignClientErrorDetail::SourceQuery(_)
+                    | crate::foreign_client::ForeignClientErrorDetail::ClientQuery(_)
+            ),
+            _ => false,
+        }
+    }
+}

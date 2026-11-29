@@ -21,6 +21,10 @@ struct Replies {
     status_queries: usize,
     channel_queries: usize,
     submitted_packets: usize,
+    preparation_outage: bool,
+    client_query_outage: bool,
+    retained_root: bool,
+    submission_error: bool,
 }
 
 fn height(n: u64) -> Height {
@@ -50,6 +54,14 @@ fn runtime(
                 ChainRequest::Config { reply_to } => reply_to.send(Ok(config.clone())).unwrap(),
                 ChainRequest::QueryApplicationStatus { reply_to } => {
                     state.status_queries += 1;
+                    if side == 0 && state.preparation_outage {
+                        reply_to
+                            .send(Err(RelayerError::query(
+                                "Ogmios WebSocket connection timed out after 10000ms".into(),
+                            )))
+                            .unwrap();
+                        continue;
+                    }
                     let answer = if state.packet_query_fails && state.status_queries > 2 {
                         Err(RelayerError::query(
                             "packet regeneration unavailable".into(),
@@ -147,8 +159,49 @@ fn runtime(
                         .unwrap();
                 }
                 ChainRequest::QueryClientState { reply_to, .. } => {
+                    if state.client_query_outage {
+                        reply_to
+                            .send(Err(RelayerError::query("client query unavailable".into())))
+                            .unwrap();
+                        continue;
+                    }
                     reply_to
                         .send(Ok((super::delayed_height_tests::cardano_client(), None)))
+                        .unwrap();
+                }
+                ChainRequest::QueryConsensusState { reply_to, .. } => {
+                    let answer = if state.retained_root {
+                        Ok((crate::consensus_state::AnyConsensusState::Probabilistic(
+                            ibc_relayer_types::clients::ics08_cardano_probabilistic::consensus_state::ConsensusState {
+                                verification_generation: 1,
+                                checkpoint_reference: vec![],
+                                packet_state_reference: vec![],
+                                root: ibc_relayer_types::core::ics23_commitment::commitment::CommitmentRoot::from_bytes(&[1; 32]),
+                                timestamp: 100_000_000_000,
+                                accepted_block_hash: "01".repeat(32),
+                                accepted_epoch: 7,
+                                unique_pools_count: 1,
+                                unique_stake_bps: 10_000,
+                                security_score_bps: 10_000,
+                            }), None))
+                    } else {
+                        Err(RelayerError::query("packet root not yet retained".into()))
+                    };
+                    reply_to.send(answer).unwrap();
+                }
+                ChainRequest::QueryClientStatus { reply_to, .. } => {
+                    reply_to.send(Ok(None)).unwrap();
+                }
+                ChainRequest::QueryProbabilisticVerification {
+                    request, reply_to, ..
+                } => {
+                    assert_eq!(
+                        request.kind,
+                        crate::chain::cardano::epoch_usability::QUERY_EPOCH_USABILITY
+                    );
+                    let response = serde_json::json!({"status":"usable","epoch":request.epoch,"generation":request.generation,"revision":0,"height":60,"timestamp":110_000_000_000u64});
+                    reply_to
+                        .send(Ok(serde_json::to_vec(&response).unwrap()))
                         .unwrap();
                 }
                 ChainRequest::SendMessagesAndWaitCheckTx {
@@ -157,7 +210,14 @@ fn runtime(
                 } => {
                     assert_eq!(side, 1, "fresh receives must target the destination");
                     state.submitted_packets += tracked_msgs.msgs.len();
-                    reply_to.send(Ok(vec![])).unwrap();
+                    let answer = if state.submission_error {
+                        Err(RelayerError::send_tx(
+                            "submission timed out with unknown outcome".into(),
+                        ))
+                    } else {
+                        Ok(vec![])
+                    };
+                    reply_to.send(answer).unwrap();
                 }
                 unexpected => panic!("unexpected route request: {unexpected:?}"),
             }
@@ -782,4 +842,111 @@ fn refund_preparation_retries_ogmios_route_query_timeout() {
     );
     assert_eq!(result.unwrap(), "refund submitted");
     assert_eq!(attempts.get(), 2);
+}
+
+fn preparation_test_packet(sequence: u64) -> OperationalData {
+    let mut data = OperationalData::new(
+        height(33),
+        OperationalDataTarget::Destination,
+        TrackingId::new_static("preparation-retry"),
+        Duration::ZERO,
+    );
+    data.push(TransitMessage {
+        event_with_height: IbcEventWithHeight::new(
+            IbcEvent::SendPacket(SendPacket {
+                packet: Packet {
+                    sequence: Sequence::from(sequence),
+                    source_port: PortId::transfer(),
+                    source_channel: ChannelId::new(0),
+                    destination_port: PortId::transfer(),
+                    destination_channel: ChannelId::new(7),
+                    data: vec![],
+                    timeout_height:
+                        ibc_relayer_types::core::ics04_channel::timeout::TimeoutHeight::Never,
+                    timeout_timestamp: Timestamp::from_nanoseconds(200_000_000_000).unwrap(),
+                },
+            }),
+            height(33),
+        ),
+        msg: Any {
+            type_url: "/ibc.core.channel.v1.MsgRecvPacket".into(),
+            value: vec![sequence as u8],
+        },
+    });
+    data
+}
+
+#[test]
+fn preparation_query_failure_keeps_current_and_later_packets_for_next_execution() {
+    let mut fixture = Fixture::new(false);
+    for sequence in [28, 29] {
+        fixture
+            .path
+            .dst_operational_data
+            .push_back(preparation_test_packet(sequence));
+    }
+    fixture.replies.lock().unwrap().preparation_outage = true;
+    for _ in 0..2 {
+        let error = fixture.path.execute_schedule().unwrap_err();
+        assert!(error.is_retryable_preparation(), "{error}");
+        assert!(fixture.path.has_pending_work());
+        let retained = fixture.path.dst_operational_data.clone_vec();
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].batch[0].msg.value, vec![28]);
+        assert_eq!(retained[1].batch[0].msg.value, vec![29]);
+        assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 0);
+    }
+    // The provider recovers and the shared client now retains the proof root.
+    // Use the existing queue, without clearing packets or restarting the worker.
+    {
+        let mut replies = fixture.replies.lock().unwrap();
+        replies.preparation_outage = false;
+        replies.retained_root = true;
+    }
+    fixture.path.execute_schedule().unwrap();
+    assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 2);
+    assert!(!fixture.path.has_pending_work());
+    fixture.path.execute_schedule().unwrap();
+    assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 2);
+    fixture.finish();
+}
+
+#[test]
+fn ambiguous_submission_is_not_requeued_as_a_preparation_failure() {
+    let mut fixture = Fixture::new(false);
+    fixture
+        .path
+        .dst_operational_data
+        .push_back(preparation_test_packet(28));
+    {
+        let mut replies = fixture.replies.lock().unwrap();
+        replies.retained_root = true;
+        replies.submission_error = true;
+    }
+    let error = fixture.path.execute_schedule().unwrap_err();
+    assert!(!error.is_retryable_preparation());
+    assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 1);
+    fixture.path.execute_schedule().unwrap();
+    assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 1);
+    fixture.finish();
+}
+
+#[test]
+fn collected_cardano_operations_survive_client_query_failure() {
+    let mut fixture = Fixture::new(true);
+    fixture.replies.lock().unwrap().client_query_outage = true;
+    for sequence in [28, 29] {
+        fixture
+            .path
+            .dst_operational_data
+            .push_back(preparation_test_packet(sequence));
+    }
+    let error = fixture.path.execute_schedule().unwrap_err();
+    assert!(error.is_retryable_preparation());
+    let retained = fixture.path.dst_operational_data.clone_vec();
+    assert_eq!(retained.len(), 2);
+    assert_eq!(retained[0].batch[0].msg.value, vec![28]);
+    assert_eq!(retained[1].batch[0].msg.value, vec![29]);
+    assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 0);
+    fixture.finish();
 }

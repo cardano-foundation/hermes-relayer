@@ -125,6 +125,11 @@ impl fmt::Display for ExpiredOrFrozen {
 
 define_error! {
     ForeignClientError {
+        SourceQuery
+            { chain_id: ChainId }
+            [ RelayerError ]
+            |e| { format!("failed querying source chain {} during client preparation", e.chain_id) },
+
         ClientCreate
             {
                 chain_id: ChainId,
@@ -2307,13 +2312,9 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
         }
 
         let src_application_latest_height = || {
-            self.src_chain().query_latest_height().map_err(|e| {
-                ForeignClientError::client_create(
-                    self.src_chain.id(),
-                    "failed fetching src network latest height with error".to_string(),
-                    e,
-                )
-            })
+            self.src_chain()
+                .query_latest_height()
+                .map_err(|e| ForeignClientError::source_query(self.src_chain.id(), e))
         };
 
         {
