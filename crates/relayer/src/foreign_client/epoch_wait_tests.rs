@@ -170,7 +170,7 @@ impl Harness {
                             .unwrap()
                             .readiness
                             .last()
-                            .is_some_and(|label| label == "certificate_after_halt");
+                            .is_some_and(|label| label == "certificate_available");
                         let answer = ready.then(|| Any {
                             type_url: MITHRIL_STAKE_CERTIFICATES_TYPE_URL.to_owned(),
                             value: raw::MithrilStakeCertificates {
@@ -527,28 +527,19 @@ fn new_updates_wait_only_for_the_base_and_used_table() {
 }
 
 #[test]
-fn staged_observation_waits_for_credited_progress_after_a_halt() {
+fn elapsed_time_without_certification_never_stages_an_observation() {
     let h = Harness::with_trace(
         None,
         Some(8),
         false,
-        &[
-            "window_five_hours",
-            "window_after_halt",
-            "window_complete",
-            "window_first_child",
-            "window_usable",
-        ],
+        &["missing", "after_halt", "unsupported"],
     );
-    assert!(h.prepare(ProofPath::Connection).unwrap().is_empty());
+    assert!(h.prepare(ProofPath::Connection).is_err());
     {
         let calls = h.requests.lock().unwrap();
-        assert!(calls.readiness.contains(&"window_after_halt".to_owned()));
-        assert_eq!(calls.activation_times.len(), 1);
-        assert_eq!(calls.activation_times[0], *calls.host_times.last().unwrap());
+        assert!(calls.operations.is_empty());
+        assert!(calls.activation_times.is_empty());
         assert_eq!(calls.certificate_submissions, 0);
-        assert_eq!(calls.operations.first(), Some(&1));
-        assert_eq!(calls.operations.last(), Some(&7));
     }
     h.close();
 }
@@ -560,11 +551,10 @@ fn staged_observation_commits_a_matching_certificate_during_the_wait() {
         Some(8),
         false,
         &[
-            "certificate_five_hours",
-            "certificate_after_halt",
-            "certificate_committed",
-            "certificate_first_child",
-            "certificate_usable",
+            "missing",
+            "after_halt",
+            "certificate_available",
+            "certified",
         ],
     );
     assert!(h.prepare(ProofPath::Connection).unwrap().is_empty());
@@ -572,13 +562,7 @@ fn staged_observation_commits_a_matching_certificate_during_the_wait() {
         let calls = h.requests.lock().unwrap();
         assert_eq!(calls.certificate_submissions, 1);
         assert_eq!(calls.activation_times.len(), 1);
-        assert_eq!(calls.readiness.last().unwrap(), "certificate_usable");
-        assert!(calls
-            .readiness
-            .contains(&"certificate_committed".to_owned()));
-        assert!(calls
-            .readiness
-            .contains(&"certificate_first_child".to_owned()));
+        assert_eq!(calls.readiness.last().unwrap(), "certified");
         assert_eq!(calls.operations.first(), Some(&1));
         assert_eq!(calls.operations.last(), Some(&7));
     }
@@ -586,38 +570,8 @@ fn staged_observation_commits_a_matching_certificate_during_the_wait() {
 }
 
 #[test]
-fn a_first_proposal_does_not_wait_for_its_own_admission() {
-    let h = Harness::with_trace(
-        None,
-        Some(8),
-        false,
-        &[
-            "certificate_unproposed",
-            "certificate_five_hours",
-            "certificate_after_halt",
-            "certificate_committed",
-            "certificate_first_child",
-            "certificate_usable",
-        ],
-    );
-    assert!(h.prepare(ProofPath::Connection).unwrap().is_empty());
-    {
-        let calls = h.requests.lock().unwrap();
-        assert_eq!(calls.certificate_submissions, 1);
-        assert_eq!(
-            calls.activation_times.len(),
-            2,
-            "one proposal and one usable commitment"
-        );
-        assert!(calls.activation_times[0] < calls.activation_times[1]);
-        assert_eq!(calls.readiness.last().unwrap(), "certificate_usable");
-    }
-    h.close();
-}
-
-#[test]
 fn unusable_clients_do_not_attempt_staging_or_activation() {
-    for frame in ["window_frozen", "window_expired", "window_unsupported"] {
+    for frame in ["frozen", "expired", "unsupported"] {
         let h = Harness::with_trace(None, Some(8), false, &[frame]);
         assert!(h.prepare(ProofPath::Connection).is_err(), "{frame}");
         assert!(h.requests.lock().unwrap().operations.is_empty(), "{frame}");
