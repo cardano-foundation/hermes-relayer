@@ -718,7 +718,7 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
             if let AnyClientState::Probabilistic(client) = &initial.client_state {
                 if client.trusting_period <= crate::chain::cardano::checkpoint::maintenance_budget()
                 {
-                    return Err(ForeignClientError::checkpoint_update(self.dst_chain.id(), "probabilistic trusting period must exceed the bounded maintenance and response-window budget, use at least 48 hours".to_owned()));
+                    return Err(ForeignClientError::checkpoint_update(self.dst_chain.id(), "probabilistic trusting period must exceed the bounded maintenance budget, use at least 48 hours".to_owned()));
                 }
             }
             return MsgCreateClient::new(
@@ -1243,7 +1243,7 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
                 let refresh_period =
                     if matches!(client_state, AnyClientState::Probabilistic(_)) {
                         // Start well before expiry to leave room for bounded history,
-                        // epoch response windows, retries and destination inclusion.
+                        // certificate availability, retries and destination inclusion.
                         {
                             let AnyClientState::Probabilistic(state) = &client_state else {
                                 unreachable!()
@@ -1400,7 +1400,7 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
             ));
         }
         // Refresh runs in a polling worker. Leave a dependent proposal for the
-        // next poll instead of blocking shutdown inside its response window.
+        // next poll instead of blocking shutdown while certification is unavailable.
         let epochs = Self::probabilistic_observation_epochs(client, &checkpoint);
         let committed = self.dst_chain.query_application_status().map_err(|error| {
             ForeignClientError::checkpoint_update(self.dst_chain.id(), error.to_string())
@@ -2092,20 +2092,13 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
         use crate::chain::cardano::staging;
         use ibc_relayer_types::clients::ics08_cardano_probabilistic::raw;
         if header.new_epoch_context.is_some() {
-            // A table Mithril has certified activates without a response window.
+            // Record certificates before staging any dependent observation.
             self.record_mithril_stake(&AnyClientState::Probabilistic(client.clone()));
         }
         let epochs = Self::probabilistic_observation_epochs(client, &header);
-        let proposal_epoch = header
-            .new_epoch_context
-            .as_ref()
-            .map(|context| context.epoch);
         let plan = staging::plan(&client.clone().into(), &header.into(), vec![])
             .map_err(|error| ForeignClientError::checkpoint_update(self.dst_chain.id(), error))?;
-        // Activation checks the live base epoch and any table used by settlement
-        // descendants. A new table gets its deadline when first proposed, so it
-        // must be submitted once before there is a deadline to wait for.
-        self.wait_for_probabilistic_epoch_challenge(&epochs, proposal_epoch)?;
+        self.wait_for_probabilistic_epoch_certification(&epochs)?;
         staging::submit(
             &plan,
             |id| self.verification_query(client, 8, id.to_vec(), vec![]),
@@ -2136,10 +2129,9 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
         })
     }
 
-    fn wait_for_probabilistic_epoch_challenge(
+    fn wait_for_probabilistic_epoch_certification(
         &self,
         epochs: &[u64],
-        proposal_epoch: Option<u64>,
     ) -> Result<(), ForeignClientError> {
         use crate::chain::cardano::epoch_usability::{
             EpochUsability, EpochUsabilityStatus, QUERY_EPOCH_USABILITY,
@@ -2191,7 +2183,6 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
                     .map_err(fail)?;
                 match readiness.status {
                     EpochUsabilityStatus::Usable => {}
-                    EpochUsabilityStatus::Unproposed if proposal_epoch == Some(epoch) => {}
                     EpochUsabilityStatus::Pending => pending = true,
                     EpochUsabilityStatus::Frozen | EpochUsabilityStatus::Expired => {
                         return Err(ForeignClientError::expired_or_frozen(
@@ -2205,7 +2196,7 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
                             readiness.reason,
                         ));
                     }
-                    EpochUsabilityStatus::Unproposed | EpochUsabilityStatus::Unsupported => {
+                    EpochUsabilityStatus::Unsupported => {
                         return Err(fail(format!(
                             "Epoch {epoch} is not supported for this operation: {}",
                             readiness.reason
@@ -2216,7 +2207,7 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
             if !pending {
                 return Ok(());
             }
-            // A newly available certificate may release the remaining stake wait.
+            // A missing certificate is never replaced by an elapsed waiting period.
             // Only committed destination readiness permits activation afterwards.
             if certificate_height != Some(committed.height) {
                 self.record_mithril_stake(&state);
@@ -2294,7 +2285,7 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
                 // The initial root exists before bootstrap imports finish. Its
                 // epoch cannot become usable until those imports are committed.
                 self.complete_bootstrap()?;
-                self.wait_for_probabilistic_epoch_challenge(&[state.accepted_epoch], None)?;
+                self.wait_for_probabilistic_epoch_certification(&[state.accepted_epoch])?;
             }
             debug!("consensus state already exists at height {target_height}, skipping update");
             trace!(?consensus_state, "consensus state");
