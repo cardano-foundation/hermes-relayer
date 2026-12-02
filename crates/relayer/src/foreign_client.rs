@@ -1273,7 +1273,8 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
     /// Submits the Mithril certificates that extend an anchored probabilistic
     /// client. Mithril publishes an epoch's distribution at least an epoch
     /// before the rollover it covers, so refresh records it well in advance.
-    /// Failures leave the challenge period in place and are only logged.
+    /// Each certificate is committed separately so simulation measures its own
+    /// verification budget. A failure stops the batch until the next refresh.
     fn record_mithril_stake(&self, state: &AnyClientState) {
         let AnyClientState::Probabilistic(client) = state else {
             return;
@@ -1296,6 +1297,21 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
                 return;
             }
         };
+        use crate::chain::cardano::mithril_stake::{
+            validate_client_message, MITHRIL_STAKE_CERTIFICATES_TYPE_URL,
+        };
+        use ibc_relayer_types::clients::ics08_cardano_probabilistic::raw;
+        use prost::Message;
+        let certificates = match validate_client_message(message).and_then(|message| {
+            raw::MithrilStakeCertificates::decode(message.value.as_slice())
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(message) => message.certificates,
+            Err(error) => {
+                warn!("invalid Mithril stake certificate response: {error}");
+                return;
+            }
+        };
         let signer = match self.dst_chain.get_signer() {
             Ok(signer) => signer,
             Err(error) => {
@@ -1303,36 +1319,50 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
                 return;
             }
         };
-        let message = MsgUpdateClient {
-            client_id: self.id.clone(),
-            header: message,
-            signer,
-        }
-        .to_any();
-        match self
-            .dst_chain
-            .send_messages_and_wait_commit(TrackedMsgs::new_single(
-                message,
-                "Mithril-certified stake",
-            )) {
-            Ok(events)
-                if events
-                    .iter()
-                    .any(|event| event.event.event_type() == IbcEventType::ChainError) =>
-            {
-                warn!(
-                    mithril_epoch = client.mithril_epoch,
-                    "Mithril stake certificates were rejected: {events:?}"
-                )
+        for certificate in certificates {
+            let message = MsgUpdateClient {
+                client_id: self.id.clone(),
+                header: ibc_proto::google::protobuf::Any {
+                    type_url: MITHRIL_STAKE_CERTIFICATES_TYPE_URL.to_owned(),
+                    value: raw::MithrilStakeCertificates {
+                        certificates: vec![certificate],
+                    }
+                    .encode_to_vec(),
+                },
+                signer: signer.clone(),
             }
-            Ok(_) => info!(
-                mithril_epoch = client.mithril_epoch,
-                "recorded Mithril-certified stake"
-            ),
-            Err(error) => warn!(
-                mithril_epoch = client.mithril_epoch,
-                "Mithril stake certificates were not committed: {error}"
-            ),
+            .to_any();
+            match self
+                .dst_chain
+                .send_messages_and_wait_commit(TrackedMsgs::new_single(
+                    message,
+                    "Mithril-certified stake",
+                )) {
+                Ok(events)
+                    if events
+                        .iter()
+                        .any(|event| event.event.event_type() == IbcEventType::ChainError) =>
+                {
+                    warn!(
+                        mithril_epoch = client.mithril_epoch,
+                        "Mithril stake certificate was rejected: {events:?}"
+                    );
+                    return;
+                }
+                Ok(_) => info!(
+                    mithril_epoch = client.mithril_epoch,
+                    "recorded Mithril-certified stake"
+                ),
+                Err(error) => {
+                    // A lost response may follow a committed transaction. The
+                    // next refresh reads the destination anchor before retrying.
+                    warn!(
+                        mithril_epoch = client.mithril_epoch,
+                        "Mithril stake certificate was not confirmed: {error}"
+                    );
+                    return;
+                }
+            }
         }
     }
 

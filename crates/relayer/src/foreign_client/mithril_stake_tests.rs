@@ -18,6 +18,9 @@ struct Harness {
 impl Harness {
     // The source holds certificates for anchor epochs listed in `available`.
     fn new(available: Vec<u64>) -> Self {
+        Self::batch(available, 1, None)
+    }
+    fn batch(available: Vec<u64>, count: u64, fail_at: Option<usize>) -> Self {
         let queried = Arc::new(Mutex::new(vec![]));
         let submitted = Arc::new(Mutex::new(vec![]));
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -35,7 +38,9 @@ impl Harness {
                             ibc_proto::google::protobuf::Any {
                                 type_url: MITHRIL_STAKE_CERTIFICATES_TYPE_URL.to_owned(),
                                 value: raw::MithrilStakeCertificates {
-                                    certificates: vec![format!("{{\"epoch\":{mithril_epoch}}}")],
+                                    certificates: (mithril_epoch..mithril_epoch + count)
+                                        .map(|epoch| format!("{{\"epoch\":{epoch}}}"))
+                                        .collect(),
                                 }
                                 .encode_to_vec(),
                             }
@@ -71,7 +76,17 @@ impl Harness {
                             raw::MithrilStakeCertificates::decode(message.value.as_slice())
                                 .unwrap(),
                         );
-                        reply_to.send(Ok(vec![])).unwrap();
+                        let failed = fail_at == Some(recorded.lock().unwrap().len());
+                        if failed {
+                            reply_to
+                                .send(Err(crate::error::Error::grpc_status(
+                                    tonic::Status::unavailable("commit response lost"),
+                                    "submit".into(),
+                                )))
+                                .unwrap();
+                        } else {
+                            reply_to.send(Ok(vec![])).unwrap();
+                        }
                     }
                     unexpected => panic!("unexpected destination request: {unexpected:?}"),
                 }
@@ -140,5 +155,28 @@ fn an_unanchored_client_never_asks_for_certificates() {
     h.client().record_mithril_stake(&client_state(0));
     assert!(h.queried.lock().unwrap().is_empty());
     assert!(h.submitted.lock().unwrap().is_empty());
+    h.close();
+}
+
+#[test]
+fn certificates_commit_individually_and_in_order() {
+    let h = Harness::batch(vec![7], 3, None);
+    h.client().record_mithril_stake(&client_state(7));
+    let sent = h.submitted.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3);
+    for (i, message) in sent.iter().enumerate() {
+        assert_eq!(
+            message.certificates,
+            vec![format!("{{\"epoch\":{}}}", 7 + i)]
+        );
+    }
+    h.close();
+}
+
+#[test]
+fn an_ambiguous_commit_stops_remaining_certificates() {
+    let h = Harness::batch(vec![7], 3, Some(2));
+    h.client().record_mithril_stake(&client_state(7));
+    assert_eq!(h.submitted.lock().unwrap().len(), 2);
     h.close();
 }
