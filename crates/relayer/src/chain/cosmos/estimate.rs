@@ -134,7 +134,7 @@ async fn estimate_gas_with_tx(
     tx: Tx,
     _account: &Account,
 ) -> Result<EstimatedGas, Error> {
-    let require_simulation = requires_observation_simulation(&tx);
+    let require_simulation = requires_cardano_verification_simulation(&tx);
     let simulated_gas = send_tx_simulate(grpc_address, tx)
         .await
         .map(|sr| sr.gas_info);
@@ -202,9 +202,9 @@ async fn estimate_gas_with_tx(
     }
 }
 
-// Packed block evidence must fit using a real simulation. The generic fallback
-// for dependent packet batches cannot establish a safe observation chunk size.
-fn requires_observation_simulation(tx: &Tx) -> bool {
+// Cardano block and Mithril verification must fit using a real simulation.
+// A fixed default gas estimate cannot establish their required budget.
+fn requires_cardano_verification_simulation(tx: &Tx) -> bool {
     use ibc_proto::ibc::core::client::v1::MsgUpdateClient;
     use ibc_relayer_types::clients::ics08_cardano_probabilistic::{
         header::PROBABILISTIC_HEADER_TYPE_URL, raw,
@@ -219,16 +219,21 @@ fn requires_observation_simulation(tx: &Tx) -> bool {
             let Ok(update) = MsgUpdateClient::decode(message.value.as_slice()) else {
                 return false;
             };
-            let Some(header) = update
-                .client_message
-                .filter(|header| header.type_url == PROBABILISTIC_HEADER_TYPE_URL)
-            else {
+            let Some(header) = update.client_message else {
                 return false;
             };
+            if header.type_url
+                == crate::chain::cardano::mithril_stake::MITHRIL_STAKE_CERTIFICATES_TYPE_URL
+            {
+                return true;
+            }
+            if header.type_url != PROBABILISTIC_HEADER_TYPE_URL {
+                return false;
+            }
             raw::ProbabilisticHeader::decode(header.value.as_slice())
                 .ok()
                 .and_then(|header| header.observation_chunk)
-                .is_some_and(|chunk| chunk.operation == 4)
+                .is_some_and(|chunk| matches!(chunk.operation, 4 | 11))
         })
 }
 
@@ -272,7 +277,7 @@ mod tests {
     #[test]
     fn block_updates_require_simulation_even_after_reducing_to_one_block() {
         for count in 1..=4 {
-            for operation in [1, 2, 4, 5, 6, 7] {
+            for operation in [1, 2, 4, 5, 6, 7, 10, 11] {
                 let header = raw::ProbabilisticHeader {
                     observation_chunk: Some(raw::ObservationChunk {
                         operation,
@@ -299,10 +304,50 @@ mod tests {
                     }),
                     ..Default::default()
                 };
-                assert_eq!(requires_observation_simulation(&tx), operation == 4);
+                assert_eq!(
+                    requires_cardano_verification_simulation(&tx),
+                    matches!(operation, 4 | 11)
+                );
             }
         }
-        assert!(!requires_observation_simulation(&Tx::default()));
+        assert!(!requires_cardano_verification_simulation(&Tx::default()));
+    }
+
+    #[test]
+    fn mithril_certificates_require_successful_simulation() {
+        let update = MsgUpdateClient {
+            client_id: "08-cardano-probabilistic-0".into(),
+            signer: "inj1relayer".into(),
+            client_message: Some(Any {
+                type_url: crate::chain::cardano::mithril_stake::MITHRIL_STAKE_CERTIFICATES_TYPE_URL
+                    .into(),
+                value: raw::MithrilStakeCertificates {
+                    certificates: vec!["{}".into()],
+                }
+                .encode_to_vec(),
+            }),
+        };
+        let tx = Tx {
+            body: Some(TxBody {
+                messages: vec![Any {
+                    type_url: "/ibc.core.client.v1.MsgUpdateClient".into(),
+                    value: update.encode_to_vec(),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(requires_cardano_verification_simulation(&tx));
+        let error = Error::grpc_status(
+            tonic::Status::unknown(
+                "account sequence mismatch, expected 1, got 2: incorrect account sequence",
+            ),
+            "send_tx_simulate".into(),
+        );
+        assert!(!can_recover_from_simulation_failure(
+            &error,
+            requires_cardano_verification_simulation(&tx)
+        ));
     }
 
     #[test]
