@@ -970,7 +970,7 @@ mod tests {
                 operation: 1,
                 ..Default::default()
             },
-            rows: vec![9; 129 * 36],
+            rows: vec![9; 5_000 * 36],
             blocks: vec![
                 raw::ProbabilisticBlock {
                     block_cbor: vec![1],
@@ -981,7 +981,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            row_suffixes: vec![vec![1; 32]; 130],
+            row_suffixes: vec![vec![1; 32]; 5_001],
             block_suffixes: vec![vec![2; 32]; 3],
         };
         let state = RefCell::new(
@@ -1009,9 +1009,11 @@ mod tests {
                 state["Sequence"] = json!(chunk.sequence);
                 match chunk.operation {
                     2 => {
-                        assert_eq!(chunk.stake_rows.len(), 36);
+                        let cursor = state["RowsRead"].as_u64().unwrap() as usize;
+                        let count = (5_000 - cursor).min(128);
+                        assert_eq!(chunk.stake_rows.len(), count * 36);
                         assert_eq!(chunk.evidence_digest, vec![1; 32]);
-                        state["RowsRead"] = json!(129)
+                        state["RowsRead"] = json!(cursor + count)
                     }
                     3 => state["CreditReady"] = json!(true),
                     4 => {
@@ -1037,6 +1039,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(receipt, vec![7; 32]);
-        assert_eq!(*operations.borrow(), vec![1, 2, 3, 4, 4, 5, 4, 6]);
+        // The first 128 rows were committed before the restart.
+        let mut expected = vec![1];
+        expected.extend([2; 39]);
+        expected.extend([3, 4, 4, 5, 4, 6]);
+        assert_eq!(*operations.borrow(), expected);
+        assert_eq!(state.borrow()["RowsRead"], json!(5_000));
     }
 }
