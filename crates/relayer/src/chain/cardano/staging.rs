@@ -965,7 +965,7 @@ mod tests {
     #[test]
     fn restart_resumes_after_imported_rows_and_finishes_body_before_next_block() {
         check_resumed_rows(129, 1);
-        check_resumed_rows(4_608, 35);
+        check_resumed_rows(5_376, 41);
     }
 
     fn check_resumed_rows(rows: usize, remaining_batches: usize) {
