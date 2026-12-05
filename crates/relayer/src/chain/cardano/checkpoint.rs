@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-/// Reserve the maximum 2,427 observation transactions at eight seconds per inclusion, source
+/// Reserve the maximum 2,435 observation transactions at eight seconds per inclusion, source
 /// settlement lookahead and a retry allowance before the checkpoint expires.
 /// Missing Mithril certification remains a separate availability requirement.
 /// A shorter configured lifetime makes maintenance immediately due.
 pub(crate) fn maintenance_budget() -> Duration {
-    Duration::from_secs(2427 * 8 + 128 * 20 + 30 * 60 + 10)
+    Duration::from_secs(2435 * 8 + 128 * 20 + 30 * 60 + 10)
 }

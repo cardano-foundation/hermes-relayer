@@ -964,13 +964,18 @@ mod tests {
 
     #[test]
     fn restart_resumes_after_imported_rows_and_finishes_body_before_next_block() {
+        check_resumed_rows(129, 1);
+        check_resumed_rows(4_608, 35);
+    }
+
+    fn check_resumed_rows(rows: usize, remaining_batches: usize) {
         let plan = ObservationPlan {
             id: vec![8; 32],
             begin: raw::ObservationChunk {
                 operation: 1,
                 ..Default::default()
             },
-            rows: vec![9; 129 * 36],
+            rows: vec![9; rows * 36],
             blocks: vec![
                 raw::ProbabilisticBlock {
                     block_cbor: vec![1],
@@ -981,7 +986,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            row_suffixes: vec![vec![1; 32]; 130],
+            row_suffixes: vec![vec![1; 32]; rows + 1],
             block_suffixes: vec![vec![2; 32]; 3],
         };
         let state = RefCell::new(
@@ -1009,9 +1014,11 @@ mod tests {
                 state["Sequence"] = json!(chunk.sequence);
                 match chunk.operation {
                     2 => {
-                        assert_eq!(chunk.stake_rows.len(), 36);
+                        let cursor = state["RowsRead"].as_u64().unwrap() as usize;
+                        let count = (rows - cursor).min(128);
+                        assert_eq!(chunk.stake_rows.len(), count * 36);
                         assert_eq!(chunk.evidence_digest, vec![1; 32]);
-                        state["RowsRead"] = json!(129)
+                        state["RowsRead"] = json!(cursor + count)
                     }
                     3 => state["CreditReady"] = json!(true),
                     4 => {
@@ -1037,6 +1044,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(receipt, vec![7; 32]);
-        assert_eq!(*operations.borrow(), vec![1, 2, 3, 4, 4, 5, 4, 6]);
+        // The first 128 rows were committed before the restart.
+        let mut expected = vec![1];
+        expected.extend(vec![2; remaining_batches]);
+        expected.extend([3, 4, 4, 5, 4, 6]);
+        assert_eq!(*operations.borrow(), expected);
+        assert_eq!(state.borrow()["RowsRead"], json!(rows));
     }
 }
