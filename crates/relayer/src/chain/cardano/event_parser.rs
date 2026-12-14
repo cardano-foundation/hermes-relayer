@@ -913,6 +913,7 @@ mod tests {
             timestamp: 1_700_000_000,
             block_cbor: vec![0x01],
             header_cbor: vec![],
+            opening_cbor: vec![],
         }
     }
 

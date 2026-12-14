@@ -199,6 +199,7 @@ mod tests {
             timestamp: 1_700_000_000_000_000_000,
             block_cbor,
             header_cbor,
+            opening_cbor: vec![],
         }
     }
 
@@ -270,6 +271,7 @@ mod tests {
             } else {
                 vec![0x82; FULL_BLOCK_CBOR_BYTES]
             },
+            opening_cbor: vec![],
             header_cbor: if compact {
                 vec![0x83; HEADER_CBOR_BYTES]
             } else {
@@ -402,6 +404,14 @@ mod tests {
         let auth = AuthInfo::decode(tx.auth_info_bytes.as_slice()).expect("AuthInfo should decode");
         assert_eq!(auth.signer_infos.len(), 1);
         assert!(auth.fee.is_some());
+    }
+
+    #[test]
+    fn opening_survives_raw_and_domain_reencoding() {
+        let mut anchor = block(42, vec![], vec![]);
+        anchor.opening_cbor = vec![0x86, 1, 2, 3, 4, 5, 6];
+        let raw = header(anchor, vec![], vec![]);
+        assert_eq!(raw_domain_round_trip(raw.clone()), raw);
     }
 
     #[test]

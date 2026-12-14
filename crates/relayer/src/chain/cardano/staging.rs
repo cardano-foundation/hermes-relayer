@@ -423,13 +423,16 @@ pub(crate) fn plan(
             return Err("Invalid native block hash".into());
         };
         record.extend_from_slice(&hash);
-        if height.revision_height > anchor_height && !block.block_cbor.is_empty() {
-            return Err("Gateway must provide compact descendant headers for staging".into());
-        }
-        let witness = if block.block_cbor.is_empty() {
-            &block.header_cbor
-        } else {
-            &block.block_cbor
+        let descendant = height.revision_height > anchor_height;
+        let witness = match (
+            block.block_cbor.as_slice(),
+            block.opening_cbor.as_slice(),
+            block.header_cbor.as_slice(),
+        ) {
+            ([], [], []) => return Err("Missing Cardano block witness".into()),
+            ([], [], header) if descendant => header,
+            (body, [], []) | ([], body, []) if !descendant => body,
+            _ => return Err("Unexpected or conflicting Cardano block witnesses".into()),
         };
         record.extend_from_slice(&(witness.len() as u32).to_be_bytes());
         record.extend_from_slice(witness);
@@ -874,7 +877,7 @@ mod tests {
                 epoch: 8,
                 timestamp: 1234,
                 hash: hex::encode([3; 32]),
-                header_cbor: vec![4, 5],
+                opening_cbor: vec![4, 5],
                 ..Default::default()
             }),
             descendant_blocks: vec![raw::ProbabilisticBlock {
@@ -909,6 +912,7 @@ mod tests {
             ..Default::default()
         };
         let plan = plan(&client, &header, vec![]).unwrap();
+        assert_eq!(plan.blocks[0].opening_cbor, vec![4, 5]);
         // Rows follow Mithril's pool ID order, which here reverses key order.
         assert_eq!(plan.rows[..28], [2; 28]);
         assert_eq!(
@@ -927,6 +931,35 @@ mod tests {
             hex::encode(&plan.block_suffixes[2]),
             "2e8bcd5d17896af3c4db1ecc52f6d6827ff840aa12a64bc3927f480c0a765845"
         );
+    }
+
+    #[test]
+    fn rejects_conflicting_or_misplaced_openings() {
+        let client = raw::ClientState {
+            storage_version: 2,
+            checkpoint_reference: vec![2; 32],
+            ..Default::default()
+        };
+        let mut header = raw::ProbabilisticHeader {
+            anchor_block: Some(raw::ProbabilisticBlock {
+                height: Some(raw::Height {
+                    revision_number: 0,
+                    revision_height: 42,
+                }),
+                hash: hex::encode([3; 32]),
+                opening_cbor: vec![4, 5],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(plan(&client, &header, vec![]).is_ok());
+        header.anchor_block.as_mut().unwrap().block_cbor = vec![6];
+        assert!(plan(&client, &header, vec![]).is_err());
+        header.anchor_block.as_mut().unwrap().block_cbor.clear();
+        let mut descendant = header.anchor_block.clone().unwrap();
+        descendant.height.as_mut().unwrap().revision_height += 1;
+        header.descendant_blocks.push(descendant);
+        assert!(plan(&client, &header, vec![]).is_err());
     }
 
     #[test]

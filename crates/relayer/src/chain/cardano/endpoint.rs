@@ -5076,6 +5076,7 @@ mod tests {
             timestamp: 1,
             block_cbor: vec![],
             header_cbor: vec![],
+            opening_cbor: vec![],
         }
     }
 
