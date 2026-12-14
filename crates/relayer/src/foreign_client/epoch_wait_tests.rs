@@ -59,14 +59,19 @@ fn observation(table_epoch: Option<u64>) -> raw::ProbabilisticHeader {
         epoch,
         timestamp: (n + 72) * 1_000_000_000,
         hash: format!("{n:064x}"),
-        header_cbor: vec![0x80],
         ..Default::default()
     };
     raw::ProbabilisticHeader {
         trusted_height: Some(height(10).into()),
-        anchor_block: Some(block(33, 7)),
+        anchor_block: Some(raw::ProbabilisticBlock {
+            block_cbor: vec![0x85, 0x80, 0x80, 0x80, 0xa0, 0x80],
+            ..block(33, 7)
+        }),
         descendant_blocks: table_epoch
-            .map(|epoch| block(34, epoch))
+            .map(|epoch| raw::ProbabilisticBlock {
+                header_cbor: vec![0x80],
+                ..block(34, epoch)
+            })
             .into_iter()
             .collect(),
         new_epoch_context: table_epoch.map(|epoch| raw::EpochContext {
