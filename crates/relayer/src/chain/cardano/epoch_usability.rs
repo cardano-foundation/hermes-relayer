@@ -10,7 +10,6 @@ pub(crate) const QUERY_EPOCH_USABILITY: u32 = 13;
 pub(crate) enum EpochUsabilityStatus {
     Usable,
     Pending,
-    Unproposed,
     Frozen,
     Expired,
     Unsupported,
