@@ -405,6 +405,13 @@ mod tests {
     }
 
     #[test]
+    fn opening_survives_raw_and_domain_reencoding() {
+        let anchor = block(42, vec![0x86, 1, 2, 3, 4, 5, 6], vec![]);
+        let raw = header(anchor, vec![], vec![]);
+        assert_eq!(raw_domain_round_trip(raw.clone()), raw);
+    }
+
+    #[test]
     fn header_cbor_tag_survives_raw_and_domain_reencoding() {
         let compact_header = vec![0xaa, 0xbb, 0xcc];
         let raw_block = raw::ProbabilisticBlock {
