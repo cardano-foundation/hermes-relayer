@@ -64,7 +64,7 @@ fn observation(table_epoch: Option<u64>) -> raw::ProbabilisticHeader {
     raw::ProbabilisticHeader {
         trusted_height: Some(height(10).into()),
         anchor_block: Some(raw::ProbabilisticBlock {
-            block_cbor: vec![0x85, 0x80, 0x80, 0x80, 0xa0, 0x80],
+            block_cbor: vec![0x86, 1, 0x80, 0x80, 0x80, 0x80, 0x80],
             ..block(33, 7)
         }),
         descendant_blocks: table_epoch

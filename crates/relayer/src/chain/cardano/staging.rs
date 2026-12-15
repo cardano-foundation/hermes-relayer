@@ -424,14 +424,10 @@ pub(crate) fn plan(
         };
         record.extend_from_slice(&hash);
         let descendant = height.revision_height > anchor_height;
-        let witness = match (
-            block.block_cbor.as_slice(),
-            block.opening_cbor.as_slice(),
-            block.header_cbor.as_slice(),
-        ) {
-            ([], [], []) => return Err("Missing Cardano block witness".into()),
-            ([], [], header) if descendant => header,
-            (body, [], []) | ([], body, []) if !descendant => body,
+        let witness = match (block.block_cbor.as_slice(), block.header_cbor.as_slice()) {
+            ([], []) => return Err("Missing Cardano block witness".into()),
+            ([], header) if descendant => header,
+            (body, []) if !descendant => body,
             _ => return Err("Unexpected or conflicting Cardano block witnesses".into()),
         };
         record.extend_from_slice(&(witness.len() as u32).to_be_bytes());
@@ -877,7 +873,7 @@ mod tests {
                 epoch: 8,
                 timestamp: 1234,
                 hash: hex::encode([3; 32]),
-                opening_cbor: vec![4, 5],
+                block_cbor: vec![4, 5],
                 ..Default::default()
             }),
             descendant_blocks: vec![raw::ProbabilisticBlock {
@@ -912,7 +908,7 @@ mod tests {
             ..Default::default()
         };
         let plan = plan(&client, &header, vec![]).unwrap();
-        assert_eq!(plan.blocks[0].opening_cbor, vec![4, 5]);
+        assert_eq!(plan.blocks[0].block_cbor, vec![4, 5]);
         // Rows follow Mithril's pool ID order, which here reverses key order.
         assert_eq!(plan.rows[..28], [2; 28]);
         assert_eq!(
@@ -947,15 +943,15 @@ mod tests {
                     revision_height: 42,
                 }),
                 hash: hex::encode([3; 32]),
-                opening_cbor: vec![4, 5],
+                block_cbor: vec![4, 5],
                 ..Default::default()
             }),
             ..Default::default()
         };
         assert!(plan(&client, &header, vec![]).is_ok());
-        header.anchor_block.as_mut().unwrap().block_cbor = vec![6];
+        header.anchor_block.as_mut().unwrap().header_cbor = vec![6];
         assert!(plan(&client, &header, vec![]).is_err());
-        header.anchor_block.as_mut().unwrap().block_cbor.clear();
+        header.anchor_block.as_mut().unwrap().header_cbor.clear();
         let mut descendant = header.anchor_block.clone().unwrap();
         descendant.height.as_mut().unwrap().revision_height += 1;
         header.descendant_blocks.push(descendant);
