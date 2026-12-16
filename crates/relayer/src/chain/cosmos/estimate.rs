@@ -7,7 +7,7 @@ use tonic::codegen::http::Uri;
 use tracing::{debug, error, span, warn, Level};
 
 use crate::chain::cosmos::encode::sign_tx;
-use crate::chain::cosmos::gas::gas_amount_to_fee;
+use crate::chain::cosmos::gas::{adjust_estimated_gas, gas_amount_to_fee, AdjustGas};
 use crate::chain::cosmos::simulate::send_tx_simulate;
 use crate::chain::cosmos::types::account::Account;
 use crate::chain::cosmos::types::config::TxConfig;
@@ -81,6 +81,12 @@ async fn estimate_fee_with_tx(
     tx: Tx,
     account: &Account,
 ) -> Result<(Fee, EstimatedGas), Error> {
+    let messages = tx
+        .body
+        .as_ref()
+        .map_or(&[][..], |body| body.messages.as_slice());
+    let appends = is_cardano_append_batch(messages);
+    let require_simulation = appends || requires_cardano_verification_simulation(&tx);
     let estimated_gas = {
         crate::time!(
             "estimate_gas_with_tx",
@@ -89,23 +95,18 @@ async fn estimate_fee_with_tx(
             }
 
         );
-        estimate_gas_with_tx(gas_config, grpc_address, tx, account).await
+        estimate_gas_with_tx(gas_config, grpc_address, tx, account, require_simulation).await
     }?;
 
     let estimated_gas_amount = estimated_gas.get_amount();
 
-    if estimated_gas_amount > gas_config.max_gas {
-        debug!(
-            id = %chain_id, estimated = ?estimated_gas_amount, max = ?gas_config.max_gas,
-            "send_tx: estimated gas is higher than max gas"
-        );
-
-        return Err(Error::tx_simulate_gas_estimate_exceeded(
-            chain_id.clone(),
-            estimated_gas_amount,
-            gas_config.max_gas,
-        ));
-    }
+    check_gas_limit(
+        chain_id,
+        estimated_gas_amount,
+        gas_config.max_gas,
+        gas_config.gas_multiplier,
+        appends,
+    )?;
 
     let adjusted_fee =
         gas_amount_to_fee(gas_config, estimated_gas_amount, chain_id, rpc_address).await;
@@ -118,6 +119,40 @@ async fn estimate_fee_with_tx(
     );
 
     Ok((adjusted_fee, estimated_gas))
+}
+
+fn check_gas_limit(
+    chain_id: &ChainId,
+    estimated_gas_amount: u64,
+    max_gas: u64,
+    gas_multiplier: f64,
+    appends: bool,
+) -> Result<(), Error> {
+    // Normal fee calculation clamps the multiplier at max_gas. For appends we
+    // can shrink the transaction instead of silently losing the safety margin.
+    let required = if appends {
+        adjust_estimated_gas(AdjustGas {
+            gas_multiplier,
+            max_gas: u64::MAX,
+            gas_amount: estimated_gas_amount,
+        })
+    } else {
+        estimated_gas_amount
+    };
+    if required > max_gas {
+        debug!(
+            id = %chain_id, estimated = ?required, max = ?max_gas,
+            "send_tx: estimated gas is higher than max gas"
+        );
+
+        return Err(Error::tx_simulate_gas_estimate_exceeded(
+            chain_id.clone(),
+            required,
+            max_gas,
+        ));
+    }
+
+    Ok(())
 }
 
 /// Try to simulate the given tx in order to estimate how much gas will be needed to submit it.
@@ -133,8 +168,8 @@ async fn estimate_gas_with_tx(
     grpc_address: &Uri,
     tx: Tx,
     _account: &Account,
+    require_simulation: bool,
 ) -> Result<EstimatedGas, Error> {
-    let require_simulation = requires_cardano_verification_simulation(&tx);
     let simulated_gas = send_tx_simulate(grpc_address, tx)
         .await
         .map(|sr| sr.gas_info);
@@ -204,37 +239,52 @@ async fn estimate_gas_with_tx(
 
 // Cardano block and Mithril verification must fit using a real simulation.
 // A fixed default gas estimate cannot establish their required budget.
-fn requires_cardano_verification_simulation(tx: &Tx) -> bool {
+#[derive(PartialEq)]
+enum VerificationStep {
+    Append,
+    Other,
+}
+
+fn verification_step(message: &Any) -> Option<VerificationStep> {
     use ibc_proto::ibc::core::client::v1::MsgUpdateClient;
     use ibc_relayer_types::clients::ics08_cardano_probabilistic::{
         header::PROBABILISTIC_HEADER_TYPE_URL, raw,
     };
+    if message.type_url != "/ibc.core.client.v1.MsgUpdateClient" {
+        return None;
+    }
+    let header = MsgUpdateClient::decode(message.value.as_slice())
+        .ok()?
+        .client_message?;
+    if header.type_url == crate::chain::cardano::mithril_stake::MITHRIL_STAKE_CERTIFICATES_TYPE_URL
+    {
+        return Some(VerificationStep::Other);
+    }
+    if header.type_url != PROBABILISTIC_HEADER_TYPE_URL {
+        return None;
+    }
+    let chunk = raw::ProbabilisticHeader::decode(header.value.as_slice())
+        .ok()?
+        .observation_chunk?;
+    match chunk.operation {
+        4 => Some(VerificationStep::Append),
+        11 => Some(VerificationStep::Other),
+        _ => None,
+    }
+}
+
+pub(super) fn is_cardano_append_batch(messages: &[Any]) -> bool {
+    !messages.is_empty()
+        && messages
+            .iter()
+            .all(|msg| verification_step(msg) == Some(VerificationStep::Append))
+}
+
+fn requires_cardano_verification_simulation(tx: &Tx) -> bool {
     tx.body
         .iter()
         .flat_map(|body| &body.messages)
-        .any(|message| {
-            if message.type_url != "/ibc.core.client.v1.MsgUpdateClient" {
-                return false;
-            }
-            let Ok(update) = MsgUpdateClient::decode(message.value.as_slice()) else {
-                return false;
-            };
-            let Some(header) = update.client_message else {
-                return false;
-            };
-            if header.type_url
-                == crate::chain::cardano::mithril_stake::MITHRIL_STAKE_CERTIFICATES_TYPE_URL
-            {
-                return true;
-            }
-            if header.type_url != PROBABILISTIC_HEADER_TYPE_URL {
-                return false;
-            }
-            raw::ProbabilisticHeader::decode(header.value.as_slice())
-                .ok()
-                .and_then(|header| header.observation_chunk)
-                .is_some_and(|chunk| matches!(chunk.operation, 4 | 11))
-        })
+        .any(|msg| verification_step(msg).is_some())
 }
 
 /// Determine whether the given error yielded by `tx_simulate`
@@ -275,6 +325,21 @@ mod tests {
     };
 
     #[test]
+    fn append_gas_limit_preserves_the_configured_margin() {
+        let chain = "cosmos-1".parse().unwrap();
+        assert!(check_gas_limit(&chain, 80, 100, 1.25, true).is_ok());
+        let error = check_gas_limit(&chain, 81, 100, 1.25, true).unwrap_err();
+        assert!(matches!(
+            error.detail(),
+            crate::error::ErrorDetail::TxSimulateGasEstimateExceeded(e)
+                if e.estimated_gas == 101 && e.max_gas == 100
+        ));
+        // Other transactions retain the existing capped multiplier.
+        assert!(check_gas_limit(&chain, 81, 100, 1.25, false).is_ok());
+        assert!(check_gas_limit(&chain, 101, 100, 1.25, false).is_err());
+    }
+
+    #[test]
     fn block_updates_require_simulation_even_after_reducing_to_one_block() {
         for count in 1..=4 {
             for operation in [1, 2, 4, 5, 6, 7, 10, 11] {
@@ -307,6 +372,10 @@ mod tests {
                 assert_eq!(
                     requires_cardano_verification_simulation(&tx),
                     matches!(operation, 4 | 11)
+                );
+                assert_eq!(
+                    is_cardano_append_batch(&tx.body.unwrap().messages),
+                    operation == 4
                 );
             }
         }

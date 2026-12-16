@@ -2063,35 +2063,48 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
         &self,
         chunk: ibc_relayer_types::clients::ics08_cardano_probabilistic::raw::ObservationChunk,
     ) -> Result<(), crate::chain::cardano::staging::StepError> {
+        self.send_observation_steps(vec![chunk])
+    }
+
+    fn send_observation_steps(
+        &self,
+        chunks: Vec<ibc_relayer_types::clients::ics08_cardano_probabilistic::raw::ObservationChunk>,
+    ) -> Result<(), crate::chain::cardano::staging::StepError> {
         use crate::chain::cardano::staging::StepError;
         use ibc_relayer_types::clients::ics08_cardano_probabilistic::{
             header::PROBABILISTIC_HEADER_TYPE_URL, raw,
         };
         use prost::Message;
         let signer = self.dst_chain.get_signer().map_err(StepError::from)?;
-        let header = raw::ProbabilisticHeader {
-            observation_chunk: Some(chunk),
-            ..Default::default()
-        };
-        let update = ibc_proto::ibc::core::client::v1::MsgUpdateClient {
-            client_id: self.id.to_string(),
-            client_message: Some(Any {
-                type_url: PROBABILISTIC_HEADER_TYPE_URL.into(),
-                value: header.encode_to_vec(),
-            }),
-            signer: signer.to_string(),
-        };
-        let message = Any {
-            type_url: "/ibc.core.client.v1.MsgUpdateClient".into(),
-            value: update.encode_to_vec(),
-        };
+        let grouped = chunks.len() > 1;
+        let messages = chunks
+            .into_iter()
+            .map(|chunk| {
+                let header = raw::ProbabilisticHeader {
+                    observation_chunk: Some(chunk),
+                    ..Default::default()
+                };
+                let update = ibc_proto::ibc::core::client::v1::MsgUpdateClient {
+                    client_id: self.id.to_string(),
+                    client_message: Some(Any {
+                        type_url: PROBABILISTIC_HEADER_TYPE_URL.into(),
+                        value: header.encode_to_vec(),
+                    }),
+                    signer: signer.to_string(),
+                };
+                Any {
+                    type_url: "/ibc.core.client.v1.MsgUpdateClient".into(),
+                    value: update.encode_to_vec(),
+                }
+            })
+            .collect();
         let events = self
             .dst_chain
-            .send_messages_and_wait_commit(TrackedMsgs::new_single(
-                message,
+            .send_messages_and_wait_commit(TrackedMsgs::new_static(
+                messages,
                 "bounded Cardano verification",
             ))
-            .map_err(StepError::from)?;
+            .map_err(|error| StepError::from_submission(error, grouped))?;
         for event in events {
             if let IbcEvent::ChainError(error) = event.event {
                 return Err(StepError::Other(error));
@@ -2129,10 +2142,21 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
         let plan = staging::plan(&client.clone().into(), &header.into(), vec![])
             .map_err(|error| ForeignClientError::checkpoint_update(self.dst_chain.id(), error))?;
         self.wait_for_probabilistic_epoch_certification(&epochs)?;
-        staging::submit(
+        let max_messages = if plan.blocks.len() > staging::BLOCKS_PER_APPEND {
+            match self.dst_chain.config().map_err(|error| {
+                ForeignClientError::checkpoint_update(self.dst_chain.id(), error.to_string())
+            })? {
+                ChainConfig::CosmosSdk(config) => config.max_msg_num.to_usize(),
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        staging::submit_batched(
             &plan,
+            max_messages,
             |id| self.verification_query(client, 8, id.to_vec(), vec![]),
-            |chunk| self.send_observation_step(chunk),
+            |chunks| self.send_observation_steps(chunks),
         )
         .map_err(|error| ForeignClientError::checkpoint_update(self.dst_chain.id(), error))?;
         let session = self
