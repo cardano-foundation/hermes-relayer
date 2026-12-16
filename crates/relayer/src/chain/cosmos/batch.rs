@@ -10,6 +10,7 @@ use tendermint_rpc::HttpClient;
 use tracing::debug;
 
 use crate::chain::cosmos::encode::encoded_tx_metrics;
+use crate::chain::cosmos::estimate::is_cardano_append_batch;
 use crate::chain::cosmos::gas::gas_amount_to_fee;
 use crate::chain::cosmos::retry::send_tx_with_account_sequence_retry;
 use crate::chain::cosmos::types::account::Account;
@@ -277,6 +278,10 @@ async fn batch_messages(
     let mut current_count = 0;
     let mut current_len = empty_body_len;
     let mut current_batch = vec![];
+    // A later append depends on the earlier messages executing in this same
+    // transaction. Let the observation planner retry a smaller group instead
+    // of sending a prefix before the entire group has passed simulation.
+    let keep_together = messages.len() > 1 && is_cardano_append_batch(&messages);
 
     for message in messages {
         let message_len = message.encoded_len();
@@ -285,9 +290,11 @@ async fn batch_messages(
         // field tag (small varint) and the length delimiter.
         let tagged_len = 1 + prost::length_delimiter_len(message_len) + message_len;
 
-        if current_count >= max_message_count
-            || tx_len(tx_envelope_len, current_len + tagged_len) > max_tx_size
-        {
+        let candidate_len = tx_len(tx_envelope_len, current_len + tagged_len);
+        if current_count >= max_message_count || candidate_len > max_tx_size {
+            if keep_together {
+                return Err(Error::message_too_big_for_tx(candidate_len));
+            }
             let insert_batch = mem::take(&mut current_batch);
 
             if insert_batch.is_empty() {
@@ -369,6 +376,67 @@ mod tests {
         };
 
         (tx_config, key_pair, account)
+    }
+
+    #[tokio::test]
+    async fn cardano_appends_fit_one_transaction_or_fail_before_broadcast() {
+        use ibc_proto::ibc::core::client::v1::MsgUpdateClient;
+        use ibc_relayer_types::clients::ics08_cardano_probabilistic::{
+            header::PROBABILISTIC_HEADER_TYPE_URL, raw,
+        };
+        use prost::Message;
+
+        let (mut config, key_pair, account) = test_fixture();
+        let memo = Memo::default();
+        let append = |sequence| {
+            let header = raw::ProbabilisticHeader {
+                observation_chunk: Some(raw::ObservationChunk {
+                    operation: 4,
+                    sequence,
+                    blocks: vec![raw::ProbabilisticBlock {
+                        header_cbor: vec![1; 2048],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            Any {
+                type_url: "/ibc.core.client.v1.MsgUpdateClient".into(),
+                value: MsgUpdateClient {
+                    client_id: "08-cardano-probabilistic-0".into(),
+                    signer: "cosmos1relayer".into(),
+                    client_message: Some(Any {
+                        type_url: PROBABILISTIC_HEADER_TYPE_URL.into(),
+                        value: header.encode_to_vec(),
+                    }),
+                }
+                .encode_to_vec(),
+            }
+        };
+        let messages = vec![append(1), append(2)];
+        config.max_msg_num = MaxMsgNum::new(2).unwrap();
+        config.max_tx_size = MaxTxSize::new(8192).unwrap();
+        let batches = batch_messages(&config, &key_pair, &account, &memo, messages.clone())
+            .await
+            .unwrap();
+        assert_eq!(batches, vec![messages.clone()]);
+        for (count, size) in [(1, 8192), (2, 4096)] {
+            config.max_msg_num = MaxMsgNum::new(count).unwrap();
+            config.max_tx_size = MaxTxSize::new(size).unwrap();
+            let error = batch_messages(&config, &key_pair, &account, &memo, messages.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error.detail(),
+                crate::error::ErrorDetail::MessageTooBigForTx(_)
+            ));
+            assert!(
+                batch_messages(&config, &key_pair, &account, &memo, vec![append(1)])
+                    .await
+                    .is_ok()
+            );
+        }
     }
 
     #[tokio::test]

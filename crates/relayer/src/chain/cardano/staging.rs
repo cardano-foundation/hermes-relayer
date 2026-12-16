@@ -270,6 +270,12 @@ impl std::fmt::Display for StepError {
 
 impl From<crate::error::Error> for StepError {
     fn from(error: crate::error::Error) -> Self {
+        Self::from_submission(error, false)
+    }
+}
+
+impl StepError {
+    pub(crate) fn from_submission(error: crate::error::Error, grouped: bool) -> Self {
         use crate::error::ErrorDetail;
         let packing_limit = match error.detail() {
             ErrorDetail::TxSimulateGasEstimateExceeded(_) | ErrorDetail::MessageTooBigForTx(_) => {
@@ -277,7 +283,12 @@ impl From<crate::error::Error> for StepError {
             }
             ErrorDetail::GrpcStatus(detail) if detail.query == "send_tx_simulate" => {
                 let message = detail.status.message();
-                message.contains("a pending body must finish before subsequent blocks are appended")
+                // A block at the end of an append can require a body continuation.
+                // In that case the verifier rejects the next append in the same tx.
+                (grouped && message.contains("session is not ready for the next block batch"))
+                    || message.contains(
+                        "a pending body must finish before subsequent blocks are appended",
+                    )
                     || message.contains(
                         "bounded verification operation exceeded its metered gas envelope",
                     )
@@ -465,11 +476,29 @@ pub(crate) fn plan(
 
 pub(crate) fn submit(
     plan: &ObservationPlan,
-    mut query: impl FnMut(&[u8]) -> Result<Value, String>,
+    query: impl FnMut(&[u8]) -> Result<Value, String>,
     mut send: impl FnMut(raw::ObservationChunk) -> Result<(), StepError>,
 ) -> Result<Vec<u8>, String> {
-    send(plan.begin.clone()).map_err(|error| error.to_string())?;
-    let mut block_limit = 4;
+    submit_batched(plan, 1, query, |mut chunks| {
+        send(chunks.pop().expect("a single observation step"))
+    })
+}
+
+// The verifier accepts four blocks per message. Only consecutive block appends
+// can be planned ahead from the same committed session cursor.
+pub(crate) const BLOCKS_PER_APPEND: usize = 4;
+const MAX_APPENDS_PER_TX: usize = 4;
+
+pub(crate) fn submit_batched(
+    plan: &ObservationPlan,
+    max_messages: usize,
+    mut query: impl FnMut(&[u8]) -> Result<Value, String>,
+    mut send: impl FnMut(Vec<raw::ObservationChunk>) -> Result<(), StepError>,
+) -> Result<Vec<u8>, String> {
+    let max_appends = max_messages.clamp(1, MAX_APPENDS_PER_TX);
+    send(vec![plan.begin.clone()]).map_err(|error| error.to_string())?;
+    let mut append_limit = max_appends;
+    let mut block_limit = BLOCKS_PER_APPEND;
     for _ in 0..4096 {
         let session = query(&plan.id)?;
         if session.get("Complete").and_then(Value::as_bool) == Some(true) {
@@ -484,6 +513,7 @@ pub(crate) fn submit(
             sequence,
             ..Default::default()
         };
+        let mut chunks = Vec::new();
         let rows = number(&session, "RowsRead")? as usize;
         if rows < (plan.rows.len() / 36) {
             chunk.operation = 2;
@@ -495,24 +525,47 @@ pub(crate) fn submit(
         } else if !session.get("PendingBlock").is_none_or(Value::is_null) {
             chunk.operation = 5
         } else {
-            let count = number(&session, "ProcessedBlocks")? as usize;
-            if count < plan.blocks.len() {
-                chunk.operation = 4;
-                chunk.blocks = plan.blocks
-                    [count..std::cmp::min(count + block_limit, plan.blocks.len())]
-                    .to_vec();
-                chunk.evidence_digest = plan.block_suffixes[count + chunk.blocks.len()].clone();
-            } else {
+            let mut offset = number(&session, "ProcessedBlocks")? as usize;
+            let remaining = plan
+                .blocks
+                .get(offset..)
+                .ok_or("Invalid processed block count")?;
+            if remaining.is_empty() {
                 chunk.operation = 6
+            } else {
+                for blocks in remaining.chunks(block_limit).take(append_limit) {
+                    offset += blocks.len();
+                    chunks.push(raw::ObservationChunk {
+                        operation: 4,
+                        session_id: plan.id.clone(),
+                        sequence: sequence
+                            .checked_add(chunks.len() as u32)
+                            .ok_or("Observation sequence overflow")?,
+                        blocks: blocks.to_vec(),
+                        evidence_digest: plan.block_suffixes[offset].clone(),
+                        ..Default::default()
+                    });
+                }
             }
         }
-        let block_count = chunk.blocks.len();
-        match send(chunk) {
-            Ok(()) => block_limit = 4,
+        if chunks.is_empty() {
+            chunks.push(chunk);
+        }
+        let attempted = chunks.len();
+        let block_count = chunks[0].blocks.len();
+        match send(chunks) {
+            Ok(()) => {
+                append_limit = max_appends;
+                block_limit = BLOCKS_PER_APPEND;
+            }
+            // Re-read committed progress before every smaller attempt. Another
+            // uploader may have advanced the session during simulation.
+            Err(StepError::PackingLimit(_)) if attempted > 1 => {
+                append_limit = attempted - 1;
+            }
             Err(StepError::PackingLimit(_)) if block_count > 1 => {
+                append_limit = 1;
                 block_limit = block_count - 1;
-                // Re-query committed progress even after a preflight rejection.
-                // Another uploader may have advanced this session meanwhile.
             }
             Err(error) => return Err(error.to_string()),
         }
@@ -577,6 +630,133 @@ mod tests {
             session["Receipt"] = json!(vec![7; 32]);
         }
         session["Sequence"] = json!(chunk.sequence);
+    }
+
+    #[test]
+    fn groups_only_appends_and_respects_the_destination_message_limit() {
+        for (max_messages, expected) in [
+            (1, vec![1, 1, 1, 1, 1, 1, 1]),
+            (2, vec![2, 2, 2, 1]),
+            (3, vec![3, 3, 1]),
+            (30, vec![4, 3]),
+        ] {
+            let plan = packing_plan(25);
+            let session = RefCell::new(ready_session());
+            let mut groups = vec![];
+            let receipt = submit_batched(
+                &plan,
+                max_messages,
+                |_| Ok(session.borrow().clone()),
+                |chunks| {
+                    if chunks[0].operation == 4 {
+                        assert!(chunks.iter().all(|chunk| chunk.operation == 4));
+                        groups.push(chunks.len());
+                    } else {
+                        assert_eq!(chunks.len(), 1);
+                    }
+                    for chunk in chunks {
+                        if chunk.operation != 1 {
+                            commit_blocks(&plan, &mut session.borrow_mut(), &chunk);
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(groups, expected);
+            assert_eq!(receipt, vec![7; 32]);
+        }
+    }
+
+    #[test]
+    fn a_rejected_group_reloads_progress_then_reduces_messages_before_blocks() {
+        let plan = packing_plan(17);
+        let session = RefCell::new(ready_session());
+        let mut attempts = vec![];
+        submit_batched(
+            &plan,
+            4,
+            |_| Ok(session.borrow().clone()),
+            |chunks| {
+                let first = &chunks[0];
+                if first.operation == 1 {
+                    return Ok(());
+                }
+                if first.operation == 4 {
+                    let blocks = first.blocks.len();
+                    attempts.push((first.sequence, chunks.len(), blocks));
+                    if attempts.len() == 1 {
+                        // Another relayer committed the first append during simulation.
+                        commit_blocks(&plan, &mut session.borrow_mut(), first);
+                    }
+                    if first.sequence <= 2 && (chunks.len() > 1 || blocks > 3) {
+                        return Err(StepError::PackingLimit("gas budget".into()));
+                    }
+                }
+                for chunk in chunks {
+                    commit_blocks(&plan, &mut session.borrow_mut(), &chunk);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            attempts,
+            [
+                (1, 4, 4),
+                (2, 3, 4),
+                (2, 2, 4),
+                (2, 1, 4),
+                (2, 1, 3),
+                (3, 3, 4)
+            ]
+        );
+    }
+
+    #[test]
+    fn lost_confirmation_never_resubmits_a_smaller_group() {
+        let plan = packing_plan(17);
+        let session = RefCell::new(ready_session());
+        let mut sends = 0;
+        let result = submit_batched(
+            &plan,
+            4,
+            |_| Ok(session.borrow().clone()),
+            |chunks| {
+                if chunks[0].operation == 1 {
+                    return Ok(());
+                }
+                sends += 1;
+                for chunk in chunks {
+                    commit_blocks(&plan, &mut session.borrow_mut(), &chunk);
+                }
+                Err(StepError::Other("confirmation timed out".into()))
+            },
+        );
+        assert_eq!(result.unwrap_err(), "confirmation timed out");
+        assert_eq!(sends, 1);
+        assert_eq!(session.borrow()["ProcessedBlocks"], 16);
+    }
+
+    #[test]
+    fn pending_body_reduces_only_a_group_rejected_during_simulation() {
+        for (query, grouped, retry) in [
+            ("send_tx_simulate", true, true),
+            ("send_tx_simulate", false, false),
+            ("broadcast", true, false),
+        ] {
+            let error = crate::error::Error::grpc_status(
+                tonic::Status::unknown("session is not ready for the next block batch"),
+                query.into(),
+            );
+            assert_eq!(
+                matches!(
+                    StepError::from_submission(error, grouped),
+                    StepError::PackingLimit(_)
+                ),
+                retry
+            );
+        }
     }
 
     #[test]
