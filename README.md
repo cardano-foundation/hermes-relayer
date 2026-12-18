@@ -174,6 +174,21 @@ Where keys are stored in `~/.hermes/keys/{chain-id}/keyring-test/{key-name}.json
 `hermes keys list --chain cosmos-hub`
 `hermes keys delete --chain cosmos-hub --key-name my-key`
 
+### Cardano Hardware Requirements
+
+Hermes, the Cardano IBC Gateway and its PostgreSQL database can run together on a single modest virtual machine. Based on our benchmarking, we recommend the following starting configuration:
+
+| Resource | Recommended |
+|---|---|
+| CPU | 1 vCPU |
+| Memory | 2 GiB |
+| Storage | 50 GiB SSD |
+| Estimated hosting cost | $14/month ($168/year) |
+
+This configuration was tested on a DigitalOcean Premium Intel Droplet. It assumes external access to Cardano and counterparty chain infrastructure, including retained Yaci history.
+
+Storage requirements grow with bridge activity.
+
 ### Cardano Light Client Model
 
 On the Cosmos side, Cardano is tracked by the probabilistic client type `08-cardano-probabilistic`, with headers encoded as `/ibc.lightclients.probabilistic.v1.ProbabilisticHeader`. Headers authenticate a Cardano HostState update transaction so the verifier can extract the committed 32-byte `ibc_state_root` and store it in consensus state. Membership and non-membership then use standard ICS-23 proofs (protobuf `ibc.core.commitment.v1.MerkleProof` bytes) against that `ibc_state_root`.
