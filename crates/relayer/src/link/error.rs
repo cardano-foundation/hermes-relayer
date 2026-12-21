@@ -7,7 +7,9 @@ use ibc_relayer_types::Height;
 use crate::channel::ChannelError;
 use crate::connection::ConnectionError;
 use crate::error::Error;
-use crate::foreign_client::{ForeignClientError, HasExpiredOrFrozenError};
+use crate::foreign_client::{
+    ForeignClientError, ForeignClientErrorDetail, HasExpiredOrFrozenError,
+};
 use crate::supervisor::Error as SupervisorError;
 use crate::transfer::TransferError;
 
@@ -182,15 +184,34 @@ impl HasExpiredOrFrozenError for LinkError {
 }
 
 impl LinkError {
+    pub(super) fn unavailable_cardano_proof_height(&self) -> Option<Height> {
+        use ibc_relayer_types::core::ics02_client::client_type::ClientType;
+
+        let LinkErrorDetail::Client(error) = self.detail() else {
+            return None;
+        };
+        let ForeignClientErrorDetail::ProofHeightUnavailable(proof) = &error.source else {
+            return None;
+        };
+        proof
+            .client_id
+            .as_str()
+            .rsplit_once('-')
+            .is_some_and(|(prefix, _)| prefix == ClientType::CardanoProbabilistic.as_str())
+            .then_some(proof.height)
+    }
+
     /// These errors come from reads, not from a transaction submission.
     pub(crate) fn is_retryable_preparation(&self) -> bool {
         match self.detail() {
             LinkErrorDetail::Query(_) => true,
-            LinkErrorDetail::Client(error) => matches!(
-                &error.source,
-                crate::foreign_client::ForeignClientErrorDetail::SourceQuery(_)
-                    | crate::foreign_client::ForeignClientErrorDetail::ClientQuery(_)
-            ),
+            LinkErrorDetail::Client(error) => {
+                matches!(
+                    &error.source,
+                    ForeignClientErrorDetail::SourceQuery(_)
+                        | ForeignClientErrorDetail::ClientQuery(_)
+                ) || self.unavailable_cardano_proof_height().is_some()
+            }
             _ => false,
         }
     }

@@ -976,7 +976,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             debug!(retry.current = i + 1, retry.max = MAX_RETRIES, "retrying");
 
             // Consume the operational data by attempting to send its messages
-            match self.send_from_operational_data::<S>(&odata) {
+            match self.send_from_operational_data::<S>(&mut odata) {
                 Ok(reply) => {
                     // Done with this op. data
                     info!("submitted");
@@ -1155,16 +1155,17 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
 
     fn send_from_operational_data<S: relay_sender::Submit>(
         &self,
-        odata: &OperationalData,
+        odata: &mut OperationalData,
     ) -> Result<S::Reply, LinkError> {
         if odata.batch.is_empty() {
             error!("ignoring empty operational data!");
             return Ok(S::Reply::empty());
         }
 
-        self.prepare_probabilistic_checkpoints(odata)?;
-
-        let msgs = odata.assemble_msgs(self)?;
+        let msgs = self.prepare_with_cardano_proof_retry(odata, |od| {
+            self.prepare_probabilistic_checkpoints(od)?;
+            od.assemble_msgs(self)
+        })?;
 
         match odata.target {
             OperationalDataTarget::Source => S::submit(self.src_chain(), msgs),
@@ -1909,6 +1910,16 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                                 od.clone(),
                             ) {
                                 Ok(reply) => self.enqueue_pending_tx(reply, od),
+                                Err(error)
+                                    if self.unordered_channel()
+                                        && cardano_proofs::eligible(&od)
+                                        && error.unavailable_cardano_proof_height().is_some() =>
+                                {
+                                    // A later packet can advance the shared client to a
+                                    // root that covers this batch on the next worker tick.
+                                    debug!(%error, "waiting for a retained Cardano packet proof");
+                                    unprocessed.push_back(od);
+                                }
                                 Err(error) => {
                                     if error.is_retryable_preparation() {
                                         unprocessed.push_back(od);
@@ -2303,15 +2314,17 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         // instant in the past, i.e. when this client update was first processed (`processed_time`)
         let scheduled_time = if od.conn_delay_needed() {
             debug!("connection delay must be taken into account: updating client");
-            let target_height = od.client_update_height(self)?;
             match od.target {
                 OperationalDataTarget::Source => {
-                    let update_height = self.update_client_src(target_height, od.tracking_id)?;
+                    let update_height =
+                        self.update_client_src(od.client_update_height(self)?, od.tracking_id)?;
                     od.set_update_height(update_height);
                     self.src_time_at_height(update_height)?
                 }
                 OperationalDataTarget::Destination => {
-                    let update_height = self.update_client_dst(target_height, od.tracking_id)?;
+                    let update_height = self.prepare_with_cardano_proof_retry(&mut od, |od| {
+                        self.update_client_dst(od.client_update_height(self)?, od.tracking_id)
+                    })?;
                     od.set_update_height(update_height);
                     self.dst_time_at_height(update_height)?
                 }
