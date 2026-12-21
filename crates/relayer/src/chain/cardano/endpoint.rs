@@ -7,6 +7,7 @@ use super::gateway_client::{
     BuiltIbcTx, BuiltIbcTxKind, GatewayClient, TxSubmitResponse, UnsignedTx,
     MAX_TENDERMINT_UPDATE_TX_CHAIN_LENGTH,
 };
+use super::generated::ibc::core::types::v1::{QueryBlockResultsResponse, QueryBlockSearchResponse};
 use super::intent_executor::{ExecutorPolicy, PendingBatches};
 use super::signing_key_pair::CardanoSigningKeyPair;
 use super::signing_policy::{
@@ -71,7 +72,7 @@ use ibc_relayer_types::core::ics24_host::identifier::{
 use ibc_relayer_types::proofs::Proofs;
 use ibc_relayer_types::signer::Signer;
 use ibc_relayer_types::Height as ICSHeight;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -3521,81 +3522,18 @@ impl ChainEndpoint for CardanoChainEndpoint {
         &self,
         request: QueryPacketEventDataRequest,
     ) -> Result<Vec<IbcEventWithHeight>, Error> {
-        use crate::chain::requests::{Qualified, QueryHeight};
-
-        let max_height: Option<u64> = match request.height {
-            Qualified::SmallerEqual(QueryHeight::Specific(h)) => Some(h.revision_height()),
-            Qualified::Equal(QueryHeight::Specific(h)) => Some(h.revision_height()),
-            _ => None,
-        };
-
-        let must_equal_height: Option<u64> = match request.height {
-            Qualified::Equal(QueryHeight::Specific(h)) => Some(h.revision_height()),
-            _ => None,
-        };
-
-        self.rt.block_on(async {
-            let mut out = Vec::new();
-
-            // If the request targets a single height, avoid block search and inspect that block only.
-            if let Some(h) = must_equal_height {
-                let response = self
-                    .gateway_client
-                    .query_block_results(h)
-                    .await
-                    .map_err(|e| Error::query(format!("Failed to query block results: {e}")))?;
-
-                out.extend(filter_packet_events_from_block_results(
-                    &request,
-                    response.block_results,
-                    h,
-                )?);
-                return Ok(out);
-            }
-
-            for seq in &request.sequences {
-                let search = self
-                    .gateway_client
-                    .query_block_search_all(
-                        request.source_channel_id.to_string(),
-                        request.destination_channel_id.to_string(),
-                        seq.to_string(),
-                        50,
-                    )
-                    .await
-                    .map_err(|e| Error::query(format!("Failed to search blocks: {e}")))?;
-
-                let mut heights: Vec<u64> = search
-                    .blocks
-                    .into_iter()
-                    .filter_map(|b| b.block.map(|bi| bi.height))
-                    .filter_map(|h| u64::try_from(h).ok())
-                    .collect();
-
-                heights.sort_unstable();
-                heights.dedup();
-
-                if let Some(max_h) = max_height {
-                    heights.retain(|h| *h <= max_h);
-                }
-
-                for h in heights {
-                    let response = self
-                        .gateway_client
-                        .query_block_results(h)
-                        .await
-                        .map_err(|e| Error::query(format!("Failed to query block results: {e}")))?;
-
-                    out.extend(filter_packet_events_from_block_results(
-                        &request,
-                        response.block_results,
-                        h,
-                    )?);
-                }
-            }
-
-            Ok(out)
-        })
+        self.rt.block_on(packet_events_from_blocks(
+            &request,
+            |seq: Sequence| {
+                self.gateway_client.query_block_search_all(
+                    request.source_channel_id.to_string(),
+                    request.destination_channel_id.to_string(),
+                    seq.to_string(),
+                    50,
+                )
+            },
+            |height| self.gateway_client.query_block_results(height),
+        ))
     }
 
     fn query_host_consensus_state(
@@ -3980,6 +3918,54 @@ impl ChainEndpoint for CardanoChainEndpoint {
             "ICS-28 CCV (Cross-Chain Validation) is not applicable to Cardano".to_string(),
         ))
     }
+}
+
+async fn packet_events_from_blocks(
+    request: &QueryPacketEventDataRequest,
+    mut search: impl AsyncFnMut(Sequence) -> Result<QueryBlockSearchResponse, super::CardanoError>,
+    mut results: impl AsyncFnMut(u64) -> Result<QueryBlockResultsResponse, super::CardanoError>,
+) -> Result<Vec<IbcEventWithHeight>, Error> {
+    use crate::chain::requests::Qualified;
+
+    if let Qualified::Equal(QueryHeight::Specific(height)) = request.height {
+        let height = height.revision_height();
+        let response = results(height)
+            .await
+            .map_err(|e| Error::query(format!("Failed to query block results: {e}")))?;
+        return filter_packet_events_from_block_results(request, response.block_results, height);
+    }
+
+    let max_height = gateway_query_height(request.height.get())
+        .map(|h| h.revision_height())
+        .unwrap_or(u64::MAX);
+    // Each block is filtered against all requested sequences, even when several searches find it.
+    let mut seen_heights = HashSet::new();
+    let mut out = Vec::new();
+    for &seq in &request.sequences {
+        let response = search(seq)
+            .await
+            .map_err(|e| Error::query(format!("Failed to search blocks: {e}")))?;
+        let mut heights: Vec<u64> = response
+            .blocks
+            .into_iter()
+            .filter_map(|b| b.block)
+            .filter_map(|b| u64::try_from(b.height).ok())
+            .filter(|&h| h <= max_height && seen_heights.insert(h))
+            .collect();
+        heights.sort_unstable();
+
+        for height in heights {
+            let response = results(height)
+                .await
+                .map_err(|e| Error::query(format!("Failed to query block results: {e}")))?;
+            out.extend(filter_packet_events_from_block_results(
+                request,
+                response.block_results,
+                height,
+            )?);
+        }
+    }
+    Ok(out)
 }
 
 fn filter_packet_events_from_block_results(
@@ -4401,6 +4387,83 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn packet_recovery_reads_a_shared_block_once() {
+        use super::super::generated::ibc::core::types::v1::{
+            BlockInfo, Event, EventAttribute, ResponseDeliverTx, ResultBlockResults,
+            ResultBlockSearch,
+        };
+        use crate::chain::requests::Qualified;
+        use ibc_relayer_types::events::WithBlockDataType;
+
+        let request = QueryPacketEventDataRequest {
+            event_id: WithBlockDataType::SendPacket,
+            source_port_id: PortId::transfer(),
+            source_channel_id: ChannelId::new(0),
+            destination_port_id: PortId::transfer(),
+            destination_channel_id: ChannelId::new(1),
+            sequences: vec![19.into(), 20.into()],
+            height: Qualified::SmallerEqual(QueryHeight::Specific(ICSHeight::new(0, 42).unwrap())),
+        };
+        let send_packet = |sequence: &str| Event {
+            r#type: "send_packet".into(),
+            event_attribute: [
+                ("packet_sequence", sequence),
+                ("packet_src_port", "transfer"),
+                ("packet_src_channel", "channel-0"),
+                ("packet_dst_port", "transfer"),
+                ("packet_dst_channel", "channel-1"),
+                ("packet_data", "deadbeef"),
+                ("packet_timeout_height", "0-0"),
+                ("packet_timeout_timestamp", "1000"),
+            ]
+            .into_iter()
+            .map(|(key, value)| EventAttribute {
+                key: key.into(),
+                value: value.into(),
+                index: true,
+            })
+            .collect(),
+        };
+        let mut searched = Vec::new();
+        let mut reads = Vec::new();
+        let events = packet_events_from_blocks(
+            &request,
+            async |seq| {
+                searched.push(seq);
+                Ok(QueryBlockSearchResponse {
+                    blocks: vec![ResultBlockSearch {
+                        block_id: 42,
+                        block: Some(BlockInfo { height: 42 }),
+                    }],
+                    total_count: 1,
+                })
+            },
+            async |height| {
+                reads.push(height);
+                Ok(QueryBlockResultsResponse {
+                    block_results: Some(ResultBlockResults {
+                        height: None,
+                        txs_results: vec![ResponseDeliverTx {
+                            code: 0,
+                            events: vec![send_packet("19"), send_packet("20")],
+                        }],
+                    }),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        let sequences: Vec<_> = events
+            .iter()
+            .map(|e| e.event.packet().unwrap().sequence)
+            .collect();
+        assert_eq!(searched, request.sequences);
+        assert_eq!(sequences, request.sequences);
+        assert_eq!(reads, [42]);
+    }
+
     #[test]
     #[ignore = "requires the Gateway ACK recovery contract fixture"]
     fn cardano_ack_recovery_gateway_contract() {
