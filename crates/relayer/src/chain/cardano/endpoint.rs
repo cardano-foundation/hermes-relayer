@@ -88,6 +88,53 @@ struct PolicyValidatedSignedTransaction {
     staged_action: Option<ValidatedTendermintSessionAction>,
 }
 
+#[derive(Clone, Copy)]
+enum SubmissionMode {
+    Commit,
+    CheckTx,
+}
+
+impl SubmissionMode {
+    async fn confirmation_height<F, Fut>(
+        self,
+        response: &TxSubmitResponse,
+        intent: &SigningIntent,
+        wait_for_acceptance: F,
+    ) -> Result<ICSHeight, Error>
+    where
+        F: FnOnce(ICSHeight) -> Fut,
+        Fut: std::future::Future<Output = Result<ICSHeight, Error>>,
+    {
+        let included = response.height.ok_or_else(|| {
+            Error::send_tx(format!("No inclusion height for {}", response.tx_hash))
+        })?;
+        tracing::info!(
+            "Transaction submitted: {} at height {}",
+            response.tx_hash,
+            included
+        );
+        // The next transfer receive can build on the included lane state.
+        // The acknowledgement proof still needs an accepted Cardano height.
+        let inclusion_suffices = match self {
+            Self::Commit => intent.uses_packet_lanes(),
+            Self::CheckTx => intent.is_transfer_receive(),
+        };
+        if inclusion_suffices {
+            return Ok(included);
+        }
+        let accepted = wait_for_acceptance(included).await?;
+        if accepted != included {
+            tracing::info!(
+                "Transaction {} inclusion height {} is now certified at {}",
+                response.tx_hash,
+                included,
+                accepted
+            );
+        }
+        Ok(accepted)
+    }
+}
+
 /// Cardano light block (placeholder)
 #[derive(Debug, Clone)]
 pub struct CardanoLightBlock {
@@ -755,7 +802,8 @@ impl CardanoChainEndpoint {
     async fn submit_ready_ibc_message(
         &self,
         messages: &mut [ibc_proto::google::protobuf::Any],
-    ) -> Result<(usize, TxSubmitResponse), Error> {
+        mode: SubmissionMode,
+    ) -> Result<(usize, TxSubmitResponse, ICSHeight), Error> {
         if let Some((partner, intent)) = self.signing_policy.ready_acknowledgement_batch(
             messages,
             &self.signer_address,
@@ -789,7 +837,12 @@ impl CardanoChainEndpoint {
                     // A policy rejection or an ambiguous broadcast propagates.
                     // Only a failed Gateway build can fall back to singletons.
                     let (response, _) = self.sign_submit_until_included(&unsigned, &intent).await?;
-                    return Ok((2, response));
+                    let height = mode
+                        .confirmation_height(&response, &intent, |h| {
+                            self.wait_for_gateway_accepted_height(h)
+                        })
+                        .await?;
+                    return Ok((2, response, height));
                 }
             }
             // Build failure is pre-broadcast. Older Gateways and transactions
@@ -798,9 +851,15 @@ impl CardanoChainEndpoint {
         let message = messages
             .first()
             .ok_or_else(|| Error::send_tx("empty ready batch".into()))?;
-        self.submit_ibc_message_until_final(&message.type_url, &message.value)
-            .await
-            .map(|response| (1, response))
+        let (response, intent) = self
+            .submit_ibc_message_until_final(&message.type_url, &message.value)
+            .await?;
+        let height = mode
+            .confirmation_height(&response, &intent, |h| {
+                self.wait_for_gateway_accepted_height(h)
+            })
+            .await?;
+        Ok((1, response, height))
     }
 
     /// Submit one logical IBC message. A staged Tendermint update may return
@@ -811,7 +870,7 @@ impl CardanoChainEndpoint {
         &self,
         message_type_url: &str,
         message_value: &[u8],
-    ) -> Result<TxSubmitResponse, Error> {
+    ) -> Result<(TxSubmitResponse, SigningIntent), Error> {
         let expected_signer = self.get_signer()?.to_string();
         let mut direct_signing_intent = SigningIntent::ibc(
             message_type_url,
@@ -845,16 +904,17 @@ impl CardanoChainEndpoint {
                 let request: ibc_proto::ibc::applications::transfer::v1::MsgTransfer =
                     prost::Message::decode(message_value)
                         .map_err(|e| Error::send_tx(e.to_string()))?;
-                return self
+                let completed = self
                     .complete_funded_intent(
                         &direct_signing_intent,
                         &request.source_port,
                         &request.source_channel,
                         &included.tx_hash,
                     )
-                    .await;
+                    .await?;
+                return Ok((completed, direct_signing_intent));
             }
-            return Ok(included);
+            return Ok((included, direct_signing_intent));
         }
 
         let mut completed_steps = 0usize;
@@ -1077,7 +1137,7 @@ impl CardanoChainEndpoint {
                 &final_response,
             )?;
 
-            return Ok(final_response);
+            return Ok((final_response, direct_signing_intent));
         }
     }
 
@@ -1820,13 +1880,18 @@ impl ChainEndpoint for CardanoChainEndpoint {
 
             let mut message_index = 0;
             while !transfers_only && message_index < tracked_msgs.msgs.len() {
-                let msg = tracked_msgs.msgs[message_index].clone();
-                tracing::debug!("Processing message type: {:?}", msg.type_url);
+                tracing::debug!(
+                    "Processing message type: {:?}",
+                    tracked_msgs.msgs[message_index].type_url
+                );
 
                 // Build, sign, and submit. Tendermint header updates repeat this
                 // operation while the Gateway returns an intermediate marker.
-                let (consumed, tx_response) = self
-                    .submit_ready_ibc_message(&mut tracked_msgs.msgs[message_index..])
+                let (consumed, tx_response, event_height) = self
+                    .submit_ready_ibc_message(
+                        &mut tracked_msgs.msgs[message_index..],
+                        SubmissionMode::Commit,
+                    )
                     .await?;
                 message_index += consumed;
 
@@ -1849,42 +1914,6 @@ impl ChainEndpoint for CardanoChainEndpoint {
                             .iter()
                             .map(|event| event.event_type.as_str())
                             .collect::<Vec<_>>()
-                    );
-                }
-
-                // Step 4: Parse events from transaction result
-                let included_height = tx_response.height.ok_or_else(|| {
-                    Error::send_tx("No height in transaction response".to_string())
-                })?;
-
-                tracing::info!(
-                    "Transaction submitted: {} at height {}",
-                    tx_response.tx_hash,
-                    included_height
-                );
-
-                // Ensure the transaction is also accepted by the active Cardano light-client mode
-                // before we treat it as "committed" from the perspective of IBC relaying.
-                let uses_lanes = SigningIntent::ibc(
-                    &msg.type_url,
-                    &msg.value,
-                    &self.signer_address,
-                    self.config.network_id,
-                )
-                .map_err(|e| Error::send_tx(e.to_string()))?
-                .uses_packet_lanes();
-                let certified_height = if uses_lanes {
-                    included_height
-                } else {
-                    self.wait_for_gateway_accepted_height(included_height)
-                        .await?
-                };
-                if certified_height.revision_height() != included_height.revision_height() {
-                    tracing::info!(
-                        "Transaction {} inclusion height {} is now certified at {}",
-                        tx_response.tx_hash,
-                        included_height,
-                        certified_height
                     );
                 }
 
@@ -1917,24 +1946,22 @@ impl ChainEndpoint for CardanoChainEndpoint {
                     .collect();
 
                 // Parse Gateway events into Hermes IbcEvent types
-                let parsed_events =
-                    super::event_parser::parse_events(proto_events, certified_height).map_err(
-                        |e| {
-                            tracing::warn!(
-                                "Failed to parse IBC events from transaction {} at {}: {}",
-                                tx_hash,
-                                certified_height,
-                                e
-                            );
-                            Error::send_tx(format!("Failed to parse events: {}", e))
-                        },
-                    )?;
+                let parsed_events = super::event_parser::parse_events(proto_events, event_height)
+                    .map_err(|e| {
+                    tracing::warn!(
+                        "Failed to parse IBC events from transaction {} at {}: {}",
+                        tx_hash,
+                        event_height,
+                        e
+                    );
+                    Error::send_tx(format!("Failed to parse events: {}", e))
+                })?;
 
                 if parsed_events.is_empty() {
                     tracing::warn!(
                         "Parsed 0 IBC events from transaction {} at {}",
                         tx_hash,
-                        certified_height
+                        event_height
                     );
                 } else {
                     tracing::info!(
@@ -1947,7 +1974,7 @@ impl ChainEndpoint for CardanoChainEndpoint {
                 // Wrap events with height
                 let events_with_height: Vec<IbcEventWithHeight> = parsed_events
                     .into_iter()
-                    .map(|event| IbcEventWithHeight::new(event, certified_height))
+                    .map(|event| IbcEventWithHeight::new(event, event_height))
                     .collect();
 
                 // Add parsed events to result
@@ -1980,29 +2007,13 @@ impl ChainEndpoint for CardanoChainEndpoint {
 
             let mut message_index = 0;
             while message_index < tracked_msgs.msgs.len() {
-                let (consumed, tx_response) = self
-                    .submit_ready_ibc_message(&mut tracked_msgs.msgs[message_index..])
+                let (consumed, tx_response, _) = self
+                    .submit_ready_ibc_message(
+                        &mut tracked_msgs.msgs[message_index..],
+                        SubmissionMode::CheckTx,
+                    )
                     .await?;
                 message_index += consumed;
-
-                let included_height = tx_response.height.ok_or_else(|| {
-                    Error::send_tx(format!(
-                        "No height in transaction response for {}",
-                        tx_response.tx_hash
-                    ))
-                })?;
-
-                let certified_height = self
-                    .wait_for_gateway_accepted_height(included_height)
-                    .await?;
-                if certified_height.revision_height() != included_height.revision_height() {
-                    tracing::info!(
-                        "Transaction {} inclusion height {} is now certified at {}",
-                        tx_response.tx_hash,
-                        included_height,
-                        certified_height
-                    );
-                }
 
                 let hash = match Hash::from_str(&tx_response.tx_hash.to_ascii_uppercase()) {
                     Ok(h) => h,
@@ -4547,28 +4558,150 @@ mod tests {
         assert_eq!(response.height.unwrap().revision_height, 42);
     }
 
-    fn escrow_return_intent() -> SigningIntent {
-        use super::super::generated::ibc::core::channel::v1::{MsgRecvPacket, Packet};
-        use prost::Message;
+    fn packet_signer() -> String {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("fixtures/packet-consolidation-signing.json"))
                 .unwrap();
-        let signer = fixture["signer"].as_str().unwrap();
+        fixture["signer"].as_str().unwrap().to_owned()
+    }
+
+    use super::super::generated::ibc::core::channel::v1::{
+        MsgAcknowledgement, MsgRecvPacket, Packet,
+    };
+
+    fn transfer_packet(destination_port: &str, sequence: u64, receiver: &str) -> Packet {
+        Packet {
+            sequence,
+            source_port: "transfer".into(),
+            source_channel: "channel-7".into(),
+            destination_port: destination_port.into(),
+            destination_channel: "channel-0".into(),
+            data: serde_json::to_vec(&serde_json::json!({
+                "denom": "transfer/channel-7/6c6f76656c616365",
+                "amount": "12000000",
+                "sender": "cosmos1sender",
+                "receiver": receiver
+            }))
+            .unwrap(),
+            timeout_timestamp: 1800000000000000000,
+            ..Default::default()
+        }
+    }
+
+    fn receive_intent(port: &str, sequence: u64) -> SigningIntent {
+        use prost::Message;
+        let signer = packet_signer();
         let request = MsgRecvPacket {
-            packet: Some(Packet {
-                sequence: 1, source_port: "transfer".into(), source_channel: "channel-7".into(),
-                destination_port: "transfer".into(), destination_channel: "channel-0".into(),
-                data: serde_json::to_vec(&serde_json::json!({"denom":"transfer/channel-7/6c6f76656c616365", "amount":"12000000", "sender":"cosmos1sender", "receiver":signer})).unwrap(),
-                timeout_timestamp: 1800000000000000000, ..Default::default()
-            }), signer: signer.into(), ..Default::default()
+            packet: Some(transfer_packet(port, sequence, &signer)),
+            signer,
+            ..Default::default()
         };
         SigningIntent::ibc(
             "/ibc.core.channel.v1.MsgRecvPacket",
             &request.encode_to_vec(),
-            signer,
+            &request.signer,
             0,
         )
         .unwrap()
+    }
+
+    fn submitted_at(height: Option<ICSHeight>) -> TxSubmitResponse {
+        TxSubmitResponse {
+            tx_hash: "ab".repeat(32),
+            height,
+            events: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn check_tx_advances_after_each_transfer_receive_is_included() {
+        for sequence in 1..=5 {
+            let included = height(40 + sequence);
+            let intent = receive_intent("transfer", sequence);
+            let confirmed = SubmissionMode::CheckTx
+                .confirmation_height(&submitted_at(Some(included)), &intent, |_| async {
+                    panic!("a receive must not wait for another acceptance window")
+                })
+                .await
+                .unwrap();
+            assert_eq!(confirmed, included);
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_receive_without_inclusion_is_an_error() {
+        let intent = receive_intent("transfer", 1);
+        for mode in [SubmissionMode::CheckTx, SubmissionMode::Commit] {
+            let result = mode
+                .confirmation_height(&submitted_at(None), &intent, |_| async {
+                    panic!("cannot wait for an unknown inclusion height")
+                })
+                .await;
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn client_updates_and_other_modules_still_require_acceptance() {
+        use super::super::generated::ibc::core::client::v1::MsgUpdateClient;
+        use prost::Message;
+        let update = MsgUpdateClient {
+            client_id: "07-tendermint-0".into(),
+            signer: packet_signer(),
+            ..Default::default()
+        };
+        let client = SigningIntent::ibc(
+            "/ibc.core.client.v1.MsgUpdateClient",
+            &update.encode_to_vec(),
+            &update.signer,
+            0,
+        )
+        .unwrap();
+        let response = submitted_at(Some(height(42)));
+        for intent in [client, receive_intent("icqhost", 1)] {
+            for mode in [SubmissionMode::CheckTx, SubmissionMode::Commit] {
+                let confirmed = mode
+                    .confirmation_height(&response, &intent, |included| async move {
+                        assert_eq!(included, height(42));
+                        Ok(height(66))
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(confirmed, height(66));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn acknowledgements_keep_their_existing_confirmation_rules() {
+        use prost::Message;
+        let ack = MsgAcknowledgement {
+            packet: Some(transfer_packet("transfer", 1, "cosmos1receiver")),
+            acknowledgement: br#"{"result":"AQ=="}"#.to_vec(),
+            signer: packet_signer(),
+            ..Default::default()
+        };
+        let intent = SigningIntent::ibc(
+            "/ibc.core.channel.v1.MsgAcknowledgement",
+            &ack.encode_to_vec(),
+            &ack.signer,
+            0,
+        )
+        .unwrap();
+        let response = submitted_at(Some(height(42)));
+        let check = SubmissionMode::CheckTx
+            .confirmation_height(&response, &intent, |_| async {
+                Err(Error::send_tx("acceptance failed".into()))
+            })
+            .await;
+        assert!(check.is_err());
+        let committed = SubmissionMode::Commit
+            .confirmation_height(&response, &intent, |_| async {
+                panic!("packet lane commits already return at inclusion")
+            })
+            .await
+            .unwrap();
+        assert_eq!(committed, height(42));
     }
 
     fn packet_build(description: &str) -> BuiltIbcTx {
@@ -4588,7 +4721,7 @@ mod tests {
         let built = Cell::new(0);
         let confirmed = Cell::new(0);
         let result = submit_packet_with_maintenance(
-            &escrow_return_intent(),
+            &receive_intent("transfer", 1),
             || async {
                 assert_eq!(
                     built.get(),
@@ -4627,7 +4760,7 @@ mod tests {
         use std::cell::Cell;
         let built = Cell::new(0);
         let result = submit_packet_with_maintenance(
-            &escrow_return_intent(),
+            &receive_intent("transfer", 1),
             || async {
                 built.set(built.get() + 1);
                 Ok(packet_build("ConsolidatePacketLiquidity"))
@@ -4644,7 +4777,7 @@ mod tests {
         use std::cell::Cell;
         let signed = Cell::new(0);
         let result = submit_packet_with_maintenance(
-            &escrow_return_intent(),
+            &receive_intent("transfer", 1),
             || async { Ok(packet_build("ConsolidatePacketLiquidity")) },
             |_, _| async {
                 signed.set(signed.get() + 1);

@@ -3839,6 +3839,10 @@ impl SigningIntent {
         self.operation == "/ibc.applications.transfer.v1.MsgTransfer"
     }
 
+    pub(super) fn is_transfer_receive(&self) -> bool {
+        self.operation == "/ibc.core.channel.v1.MsgRecvPacket" && self.uses_packet_lanes()
+    }
+
     pub fn acknowledgement_batch(
         messages: &[ibc_proto::google::protobuf::Any],
         signer: &str,
