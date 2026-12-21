@@ -114,7 +114,7 @@ impl Timestamp {
         self.time.map_or(0, |time| {
             let t: OffsetDateTime = time.into();
             let s = t.unix_timestamp_nanos();
-            assert!(s >= 0, "time {time:?} has negative `.timestamp()`");
+            assert!(s >= 0, "timestamp precedes the Unix epoch");
             s.try_into().unwrap()
         })
     }

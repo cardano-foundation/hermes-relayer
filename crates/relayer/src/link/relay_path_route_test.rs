@@ -4,9 +4,12 @@ use super::*;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use ibc_relayer_types::core::ics02_client::events::{Attributes, UpdateClient};
 use ibc_relayer_types::core::ics03_connection::connection::{ConnectionEnd, Counterparty};
 use ibc_relayer_types::core::ics04_channel::channel::Counterparty as ChannelCounterparty;
 use ibc_relayer_types::core::ics23_commitment::commitment::CommitmentPrefix;
+use ibc_relayer_types::core::ics23_commitment::merkle::MerkleProof;
+use prost::Message;
 
 use crate::chain::handle::{BaseChainHandle, ChainRequest};
 use crate::error::Error as RelayerError;
@@ -20,10 +23,12 @@ struct Replies {
     height: u64,
     status_queries: usize,
     channel_queries: usize,
-    submitted_packets: usize,
     preparation_outage: bool,
     client_query_outage: bool,
-    retained_root: bool,
+    roots: Vec<Height>,
+    proof_queries: Vec<(Height, Sequence)>,
+    missing_proof: Option<Sequence>,
+    submitted: Vec<Any>,
     submission_error: bool,
 }
 
@@ -132,8 +137,52 @@ fn runtime(
                         .send(Ok(request.packet_commitment_sequences))
                         .unwrap();
                 }
-                ChainRequest::QueryPacketCommitment { reply_to, .. } => {
-                    reply_to.send(Ok((vec![1; 32], None))).unwrap();
+                ChainRequest::QueryUnreceivedAcknowledgement { request, reply_to } => {
+                    reply_to.send(Ok(request.packet_ack_sequences)).unwrap();
+                }
+                ChainRequest::QueryPacketAcknowledgement {
+                    request,
+                    include_proof,
+                    reply_to,
+                } => {
+                    assert_eq!(side, 0);
+                    assert!(matches!(include_proof, IncludeProof::Yes));
+                    assert_eq!(request.channel_id, ChannelId::new(0));
+                    let QueryHeight::Specific(height) = request.height else {
+                        panic!("expected an exact acknowledgement proof height");
+                    };
+                    state.proof_queries.push((height, request.sequence));
+                    reply_to
+                        .send(Ok((
+                            br#"{"result":"AQ=="}"#.to_vec(),
+                            Some(MerkleProof {
+                                proofs: vec![Default::default()],
+                            }),
+                        )))
+                        .unwrap();
+                }
+                ChainRequest::QueryPacketCommitment {
+                    request,
+                    include_proof,
+                    reply_to,
+                } => {
+                    let QueryHeight::Specific(height) = request.height else {
+                        reply_to.send(Ok((vec![1; 32], None))).unwrap();
+                        continue;
+                    };
+                    assert_eq!(side, 0);
+                    assert!(matches!(include_proof, IncludeProof::Yes));
+                    state.proof_queries.push((height, request.sequence));
+                    // ICS-04 commitment for the packet in preparation_test_packet.
+                    let value = hex::decode(
+                        "d9200820b9e7ce4167adabf98e7458d6b26c07ab617687989aa7fbc7bcf7d2e3",
+                    )
+                    .unwrap();
+                    let proof =
+                        (state.missing_proof != Some(request.sequence)).then(|| MerkleProof {
+                            proofs: vec![Default::default()],
+                        });
+                    reply_to.send(Ok((value, proof))).unwrap();
                 }
                 ChainRequest::BuildPacketProofs {
                     height: proof_height,
@@ -165,12 +214,22 @@ fn runtime(
                             .unwrap();
                         continue;
                     }
-                    reply_to
-                        .send(Ok((super::delayed_height_tests::cardano_client(), None)))
-                        .unwrap();
+                    let mut client = super::delayed_height_tests::cardano_client();
+                    if let crate::client_state::AnyClientState::Probabilistic(c) = &mut client {
+                        if let Some(latest) = state.roots.iter().max() {
+                            c.latest_height = *latest;
+                        }
+                        c.latest_checkpoint_height = Some(height(state.height));
+                    }
+                    reply_to.send(Ok((client, None))).unwrap();
                 }
-                ChainRequest::QueryConsensusState { reply_to, .. } => {
-                    let answer = if state.retained_root {
+                ChainRequest::QueryConsensusStateHeights { reply_to, .. } => {
+                    reply_to.send(Ok(state.roots.clone())).unwrap();
+                }
+                ChainRequest::QueryConsensusState {
+                    request, reply_to, ..
+                } => {
+                    let answer = if state.roots.contains(&request.consensus_height) {
                         Ok((crate::consensus_state::AnyConsensusState::Probabilistic(
                             ibc_relayer_types::clients::ics08_cardano_probabilistic::consensus_state::ConsensusState {
                                 verification_generation: 1,
@@ -199,17 +258,51 @@ fn runtime(
                         request.kind,
                         crate::chain::cardano::epoch_usability::QUERY_EPOCH_USABILITY
                     );
-                    let response = serde_json::json!({"status":"usable","epoch":request.epoch,"generation":request.generation,"revision":0,"height":60,"timestamp":110_000_000_000u64});
+                    let response = serde_json::json!({"status":"usable","epoch":request.epoch,"generation":request.generation,"revision":0,"height":state.height,"timestamp":110_000_000_000u64});
                     reply_to
                         .send(Ok(serde_json::to_vec(&response).unwrap()))
                         .unwrap();
+                }
+                ChainRequest::SendMessagesAndWaitCommit {
+                    tracked_msgs,
+                    reply_to,
+                } => {
+                    assert!(tracked_msgs.msgs.is_empty(), "the root is already retained");
+                    reply_to.send(Ok(vec![])).unwrap();
+                }
+                ChainRequest::QueryPacketEventDataFromTxs {
+                    request: QueryTxRequest::Client(request),
+                    reply_to,
+                } => {
+                    assert_eq!(request.consensus_height, height(40));
+                    reply_to
+                        .send(Ok(vec![IbcEventWithHeight::new(
+                            IbcEvent::UpdateClient(UpdateClient::from(Attributes {
+                                client_id: request.client_id,
+                                client_type: ClientType::CardanoProbabilistic,
+                                consensus_height: request.consensus_height,
+                            })),
+                            height(59),
+                        )]))
+                        .unwrap();
+                }
+                ChainRequest::QueryHostConsensusState { request, reply_to } => {
+                    use ibc_relayer_types::clients::ics07_tendermint::consensus_state::ConsensusState;
+                    assert!(matches!(request.height, QueryHeight::Specific(h) if h == height(59)));
+                    reply_to.send(Ok(crate::consensus_state::AnyConsensusState::Tendermint(
+                        ConsensusState::new(
+                            ibc_relayer_types::core::ics23_commitment::commitment::CommitmentRoot::from_bytes(&[1; 32]),
+                            tendermint::Time::from_unix_timestamp(109, 0).unwrap(),
+                            tendermint::Hash::Sha256([2; 32]),
+                        ),
+                    ))).unwrap();
                 }
                 ChainRequest::SendMessagesAndWaitCheckTx {
                     tracked_msgs,
                     reply_to,
                 } => {
                     assert_eq!(side, 1, "fresh receives must target the destination");
-                    state.submitted_packets += tracked_msgs.msgs.len();
+                    state.submitted.extend(tracked_msgs.msgs);
                     let answer = if state.submission_error {
                         Err(RelayerError::send_tx(
                             "submission timed out with unknown outcome".into(),
@@ -524,7 +617,7 @@ fn fresh_receives_progress_while_a_cardano_refund_is_pending_or_failed() {
         fixture.path.dst_operational_data.push_back(receive);
         fixture.path.execute_schedule().unwrap();
         assert_eq!(
-            fixture.replies.lock().unwrap().submitted_packets,
+            fixture.replies.lock().unwrap().submitted.len(),
             (sequence - 21) as usize
         );
         assert_eq!(fixture.path.source_submission.is_some(), sequence < 24);
@@ -578,7 +671,7 @@ fn idle_schedule_does_not_query_an_unavailable_route() {
     .is_err());
     assert!(link.a_to_b.has_pending_work());
     assert!(replies.lock().unwrap().channel_queries > 0);
-    assert_eq!(replies.lock().unwrap().submitted_packets, 0);
+    assert_eq!(replies.lock().unwrap().submitted.len(), 0);
     drop(link);
     for worker in workers {
         worker.join().unwrap();
@@ -730,7 +823,7 @@ fn waiting_for_a_refund_polls_completion_without_competing_route_queries() {
     )
     .is_err());
     assert!(replies.lock().unwrap().channel_queries > 0);
-    assert_eq!(replies.lock().unwrap().submitted_packets, 0);
+    assert_eq!(replies.lock().unwrap().submitted.len(), 0);
     drop(link);
     for worker in workers {
         worker.join().unwrap();
@@ -860,7 +953,7 @@ fn preparation_test_packet(sequence: u64) -> OperationalData {
                     source_channel: ChannelId::new(0),
                     destination_port: PortId::transfer(),
                     destination_channel: ChannelId::new(7),
-                    data: vec![],
+                    data: b"packet".to_vec(),
                     timeout_height:
                         ibc_relayer_types::core::ics04_channel::timeout::TimeoutHeight::Never,
                     timeout_timestamp: Timestamp::from_nanoseconds(200_000_000_000).unwrap(),
@@ -874,6 +967,113 @@ fn preparation_test_packet(sequence: u64) -> OperationalData {
         },
     });
     data
+}
+
+#[test]
+fn skipped_cardano_heights_are_reproved_and_sent_in_the_same_schedule() {
+    use ibc_proto::ibc::core::channel::v1::MsgRecvPacket;
+    let mut fixture = Fixture::new(false);
+    {
+        let mut state = fixture.replies.lock().unwrap();
+        state.height = 6476;
+        state.roots = vec![height(6400), height(6409)];
+    }
+    for sequence in 1..=8 {
+        let mut data = preparation_test_packet(sequence);
+        data.proofs_height = height(6401 + (sequence - 1) / 2);
+        data.batch[0].event_with_height.height = data.proofs_height;
+        fixture.path.dst_operational_data.push_back(data);
+    }
+
+    fixture.path.execute_schedule().unwrap();
+    assert!(!fixture.path.has_pending_work());
+    {
+        let state = fixture.replies.lock().unwrap();
+        assert_eq!(state.submitted.len(), 8);
+        assert_eq!(state.proof_queries.len(), 8);
+        for (i, msg) in state.submitted.iter().enumerate() {
+            let sequence = i as u64 + 1;
+            let packet = MsgRecvPacket::decode(msg.value.as_slice()).unwrap();
+            assert_eq!(packet.packet.unwrap().sequence, sequence);
+            assert_eq!(state.proof_queries[i], (height(6409), sequence.into()));
+            assert_eq!(packet.proof_height, Some(height(6409).into()));
+            assert_eq!(packet.proof_commitment, [10, 0]);
+        }
+    }
+    fixture.finish();
+}
+
+#[test]
+fn rebuilt_acknowledgement_waits_for_the_new_connection_delay() {
+    use ibc_proto::ibc::core::channel::v1::MsgAcknowledgement;
+    let mut fixture = Fixture::new(false);
+    fixture.replies.lock().unwrap().roots.push(height(40));
+    let mut data = OperationalData::new(
+        height(33),
+        OperationalDataTarget::Destination,
+        TrackingId::new_static("delayed-ack"),
+        Duration::from_secs(10),
+    );
+    let mut message = preparation_test_packet(1).batch.remove(0);
+    let mut packet = message.event_with_height.event.packet().unwrap().clone();
+    std::mem::swap(&mut packet.source_channel, &mut packet.destination_channel);
+    message.event_with_height.event = IbcEvent::WriteAcknowledgement(WriteAcknowledgement {
+        packet,
+        ack: br#"{"result":"AQ=="}"#.to_vec(),
+    });
+    data.push(message);
+
+    fixture.path.schedule_operational_data(data).unwrap();
+    fixture.path.execute_schedule().unwrap();
+    assert!(fixture.replies.lock().unwrap().submitted.is_empty());
+    let queued = fixture.path.dst_operational_data.clone_vec();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].proofs_height, height(40));
+    assert_eq!(queued[0].batch[0].event_with_height.height, height(33));
+    let ack = MsgAcknowledgement::decode(queued[0].batch[0].msg.value.as_slice()).unwrap();
+    assert_eq!(ack.proof_height, Some(height(40).into()));
+    assert_eq!(ack.acknowledgement, br#"{"result":"AQ=="}"#);
+    fixture.finish();
+}
+
+#[test]
+fn missing_replacement_proof_keeps_the_whole_batch_for_the_next_schedule() {
+    let mut fixture = Fixture::new(false);
+    let mut batch = preparation_test_packet(1);
+    batch.batch.extend(preparation_test_packet(2).batch);
+    fixture.path.dst_operational_data.push_back(batch);
+    {
+        let mut state = fixture.replies.lock().unwrap();
+        state.roots = vec![height(30)];
+        state.missing_proof = Some(2.into());
+    }
+
+    // The checkpoint at 60 has no packet root and 30 predates the packets.
+    fixture.path.execute_schedule().unwrap();
+    assert!(fixture.path.has_pending_work());
+    {
+        let mut state = fixture.replies.lock().unwrap();
+        assert!(state.proof_queries.is_empty());
+        state.roots.push(height(40));
+    }
+
+    // A missing leaf for packet 2 must not block an unrelated ready packet.
+    let mut ready = preparation_test_packet(3);
+    ready.proofs_height = height(40);
+    ready.batch[0].event_with_height.height = height(40);
+    fixture.path.dst_operational_data.push_back(ready);
+    fixture.path.execute_schedule().unwrap();
+    {
+        let mut state = fixture.replies.lock().unwrap();
+        assert_eq!(state.submitted.len(), 1);
+        assert_eq!(state.submitted[0].value, [3]);
+        assert_eq!(state.proof_queries.len(), 2);
+        state.missing_proof = None;
+    }
+    fixture.path.execute_schedule().unwrap();
+    assert_eq!(fixture.replies.lock().unwrap().submitted.len(), 3);
+    assert!(!fixture.path.has_pending_work());
+    fixture.finish();
 }
 
 #[test]
@@ -894,20 +1094,20 @@ fn preparation_query_failure_keeps_current_and_later_packets_for_next_execution(
         assert_eq!(retained.len(), 2);
         assert_eq!(retained[0].batch[0].msg.value, vec![28]);
         assert_eq!(retained[1].batch[0].msg.value, vec![29]);
-        assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 0);
+        assert_eq!(fixture.replies.lock().unwrap().submitted.len(), 0);
     }
     // The provider recovers and the shared client now retains the proof root.
     // Use the existing queue, without clearing packets or restarting the worker.
     {
         let mut replies = fixture.replies.lock().unwrap();
         replies.preparation_outage = false;
-        replies.retained_root = true;
+        replies.roots.push(height(33));
     }
     fixture.path.execute_schedule().unwrap();
-    assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 2);
+    assert_eq!(fixture.replies.lock().unwrap().submitted.len(), 2);
     assert!(!fixture.path.has_pending_work());
     fixture.path.execute_schedule().unwrap();
-    assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 2);
+    assert_eq!(fixture.replies.lock().unwrap().submitted.len(), 2);
     fixture.finish();
 }
 
@@ -920,14 +1120,14 @@ fn ambiguous_submission_is_not_requeued_as_a_preparation_failure() {
         .push_back(preparation_test_packet(28));
     {
         let mut replies = fixture.replies.lock().unwrap();
-        replies.retained_root = true;
+        replies.roots.push(height(33));
         replies.submission_error = true;
     }
     let error = fixture.path.execute_schedule().unwrap_err();
     assert!(!error.is_retryable_preparation());
-    assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 1);
+    assert_eq!(fixture.replies.lock().unwrap().submitted.len(), 1);
     fixture.path.execute_schedule().unwrap();
-    assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 1);
+    assert_eq!(fixture.replies.lock().unwrap().submitted.len(), 1);
     fixture.finish();
 }
 
@@ -947,6 +1147,6 @@ fn collected_cardano_operations_survive_client_query_failure() {
     assert_eq!(retained.len(), 2);
     assert_eq!(retained[0].batch[0].msg.value, vec![28]);
     assert_eq!(retained[1].batch[0].msg.value, vec![29]);
-    assert_eq!(fixture.replies.lock().unwrap().submitted_packets, 0);
+    assert_eq!(fixture.replies.lock().unwrap().submitted.len(), 0);
     fixture.finish();
 }

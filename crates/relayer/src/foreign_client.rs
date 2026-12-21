@@ -170,6 +170,18 @@ define_error! {
                 format_args!("error raised while updating client on chain {0}: {1}", e.chain_id, e.description)
             },
 
+        ProofHeightUnavailable
+            {
+                client_id: ClientId,
+                chain_id: ChainId,
+                height: Height,
+            }
+            [ RelayerError ]
+            |e| {
+                format_args!("proof consensus state at {} is unavailable for client {} on chain {} (a checkpoint cursor is insufficient)",
+                    e.height, e.client_id, e.chain_id)
+            },
+
         CheckpointUpdate
             {
                 chain_id: ChainId,
@@ -2733,18 +2745,23 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
     }
 
     fn require_consensus_state_for_proof(&self, height: Height) -> Result<(), ForeignClientError> {
-        self.dst_chain().query_consensus_state(
-            QueryConsensusStateRequest {
-                client_id: self.id().clone(),
-                consensus_height: height,
-                query_height: QueryHeight::Latest,
-            },
-            IncludeProof::No,
-        ).map_err(|error| ForeignClientError::client_update(
-            self.dst_chain.id(),
-            format!("proof consensus state at {height} is unavailable; rebuild proofs at a retained root-bearing anchor (a checkpoint cursor is insufficient)"),
-            error,
-        ))?;
+        self.dst_chain()
+            .query_consensus_state(
+                QueryConsensusStateRequest {
+                    client_id: self.id().clone(),
+                    consensus_height: height,
+                    query_height: QueryHeight::Latest,
+                },
+                IncludeProof::No,
+            )
+            .map_err(|error| {
+                ForeignClientError::proof_height_unavailable(
+                    self.id.clone(),
+                    self.dst_chain.id(),
+                    height,
+                    error,
+                )
+            })?;
         Ok(())
     }
 

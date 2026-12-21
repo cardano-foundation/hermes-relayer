@@ -1,4 +1,4 @@
-//! Reuse available Cosmos states for work already ready to reach Cardano.
+//! Rebuild packet proofs at consensus heights retained by the counterparty.
 use super::*;
 
 use ibc_relayer_types::core::ics23_commitment::commitment::CommitmentProofBytes;
@@ -8,6 +8,78 @@ use sha2::{Digest, Sha256};
 use crate::chain::requests::QueryPacketAcknowledgementRequest;
 
 impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
+    /// Retry preparation once, before submitting any packet messages. The
+    /// replacement still goes through the normal client and epoch checks.
+    pub(super) fn prepare_with_cardano_proof_retry<T>(
+        &self,
+        operation: &mut OperationalData,
+        prepare: impl Fn(&OperationalData) -> Result<T, LinkError>,
+    ) -> Result<T, LinkError> {
+        use crate::foreign_client::HasExpiredOrFrozenError;
+
+        let missing = match prepare(operation) {
+            Err(error)
+                if error.unavailable_cardano_proof_height() == Some(operation.proofs_height)
+                    && eligible(operation)
+                    && matches!(self.src_chain().config(), Ok(ChainConfig::Cardano(_))) =>
+            {
+                error
+            }
+            result => return result,
+        };
+        let source = self
+            .src_chain()
+            .query_application_status()
+            .map_err(|e| LinkError::query(self.src_chain().id(), e))?;
+        let Some(minimum) = required_query_height(operation) else {
+            return Err(missing);
+        };
+        if source.height.revision_number() != operation.proofs_height.revision_number()
+            || minimum.revision_number() != source.height.revision_number()
+            || source.height <= operation.proofs_height
+            || source.height < minimum
+        {
+            return Err(missing);
+        }
+
+        // Cardano proofs use the retained height itself. A later checkpoint
+        // alone cannot authenticate a packet.
+        let retained = match self.restore_dst_client().retained_proof_heights(
+            minimum.max(operation.proofs_height.increment()),
+            source.height,
+        ) {
+            Ok(heights) => heights,
+            Err(error) if error.is_expired_or_frozen_error() => {
+                return Err(LinkError::client(error))
+            }
+            Err(error) => {
+                warn!(%error, "could not discover retained Cardano packet roots");
+                return Err(missing);
+            }
+        };
+        if retained.is_empty() {
+            return Err(missing);
+        }
+        let destination = self
+            .dst_chain()
+            .query_application_status()
+            .map_err(|e| LinkError::query(self.dst_chain().id(), e))?;
+        for height in retained {
+            match self.reprove_cardano_operation(operation, height, &destination) {
+                Ok(Some(rebuilt)) => {
+                    info!(from = %operation.proofs_height, to = %height,
+                        "rebuilt Cardano packet proofs at a retained height");
+                    *operation = rebuilt;
+                    return prepare(operation);
+                }
+                Ok(None) => {}
+                Err(error) => debug!(%error, %height, "could not rebuild Cardano packet proofs"),
+            }
+        }
+        // Preserve the retryable error and original batch for the next worker tick.
+        Err(missing)
+    }
+
     pub(super) fn reuse_cardano_proof_heights(&self, operations: &mut VecDeque<OperationalData>) {
         if operations.is_empty()
             || !matches!(self.dst_chain().config(), Ok(ChainConfig::Cardano(_)))
@@ -97,7 +169,16 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     ) -> Result<Option<OperationalData>, LinkError> {
         let mut rebuilt = operation.clone();
         rebuilt.proofs_height = query_height;
-        if operation.conn_delay_needed() && operation.proofs_height != query_height {
+        let cardano_source = matches!(
+            self.src_chain().config().map_err(LinkError::relayer)?,
+            ChainConfig::Cardano(_)
+        );
+        // For a Cardano source, recovery runs before the delay is scheduled.
+        // For a Cardano destination, the replacement delay must already have elapsed.
+        if !cardano_source
+            && operation.conn_delay_needed()
+            && operation.proofs_height != query_height
+        {
             let processed = Self::update_height(
                 self.dst_chain(),
                 self.dst_client_id().clone(),
@@ -156,7 +237,14 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                             IncludeProof::Yes,
                         )
                         .map_err(LinkError::relayer)?;
-                    (value, proof, Sha256::digest(&event.ack).to_vec())
+                    // The Cardano gateway returns the acknowledgement bytes.
+                    // Cosmos returns the stored commitment to those bytes.
+                    let expected = if cardano_source {
+                        event.ack.clone()
+                    } else {
+                        Sha256::digest(&event.ack).to_vec()
+                    };
+                    (value, proof, expected)
                 }
                 _ => return Ok(None),
             };
@@ -226,7 +314,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     }
 }
 
-fn eligible(operation: &OperationalData) -> bool {
+pub(super) fn eligible(operation: &OperationalData) -> bool {
     operation.target == OperationalDataTarget::Destination
         && !operation.batch.is_empty()
         && operation.batch.iter().all(|transit| {
