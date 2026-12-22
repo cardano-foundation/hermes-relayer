@@ -33,9 +33,9 @@ use crate::chain::requests::{
     QueryConnectionsRequest, QueryConsensusStateHeightsRequest, QueryConsensusStateRequest,
     QueryHeight, QueryHostConsensusStateRequest, QueryNextSequenceReceiveRequest,
     QueryPacketAcknowledgementRequest, QueryPacketAcknowledgementsRequest,
-    QueryPacketCommitmentRequest, QueryPacketCommitmentsRequest, QueryPacketEventDataRequest,
-    QueryPacketReceiptRequest, QueryTxRequest, QueryUnreceivedAcksRequest,
-    QueryUnreceivedPacketsRequest, QueryUpgradedClientStateRequest,
+    QueryPacketCommitmentRequest, QueryPacketCommitmentsRequest, QueryPacketDelayRequest,
+    QueryPacketEventDataRequest, QueryPacketReceiptRequest, QueryTxRequest,
+    QueryUnreceivedAcksRequest, QueryUnreceivedPacketsRequest, QueryUpgradedClientStateRequest,
     QueryUpgradedConsensusStateRequest,
 };
 use crate::chain::tracking::TrackedMsgs;
@@ -3545,6 +3545,15 @@ impl ChainEndpoint for CardanoChainEndpoint {
             },
             |height| self.gateway_client.query_block_results(height),
         ))
+    }
+
+    fn query_packet_delay(
+        &self,
+        request: QueryPacketDelayRequest,
+    ) -> Result<std::time::Duration, Error> {
+        self.rt
+            .block_on(self.gateway_client.query_packet_delay(request))
+            .map_err(|e| Error::query(format!("Cardano packet delay query failed: {e}")))
     }
 
     fn query_host_consensus_state(

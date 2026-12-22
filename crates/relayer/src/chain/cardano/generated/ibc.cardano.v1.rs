@@ -444,6 +444,21 @@ pub mod query_client {
             self.inner = self.inner.max_encoding_message_size(limit);
             self
         }
+        pub async fn packet_delay(
+            &mut self,
+            request: impl tonic::IntoRequest<super::QueryPacketDelayRequest>,
+        ) -> std::result::Result<tonic::Response<super::QueryPacketDelayResponse>, tonic::Status>
+        {
+            self.inner.ready().await.map_err(|e| {
+                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
+            })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static("/ibc.cardano.v1.Query/PacketDelay");
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("ibc.cardano.v1.Query", "PacketDelay"));
+            self.inner.unary(req, path, codec).await
+        }
         /// Events queries IBC events from Cardano blocks since a given height
         pub async fn events(
             &mut self,
@@ -461,6 +476,25 @@ pub mod query_client {
             self.inner.unary(req, path, codec).await
         }
     }
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QueryPacketDelayRequest {
+    #[prost(string, tag = "1")]
+    pub connection_id: String,
+    #[prost(string, tag = "2")]
+    pub client_id: String,
+    #[prost(uint64, tag = "3")]
+    pub revision_number: u64,
+    #[prost(uint64, tag = "4")]
+    pub revision_height: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QueryPacketDelayResponse {
+    #[prost(uint64, tag = "1")]
+    pub earliest_valid_time_ns: u64,
+    #[prost(uint64, tag = "2")]
+    pub current_time_ns: u64,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
