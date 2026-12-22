@@ -2868,10 +2868,11 @@ impl ChainEndpoint for CardanoChainEndpoint {
             // Query channel from Gateway
             let response_bytes = self
                 .gateway_client
-                .query_channel(
+                .query_channel_with_proof(
                     request.port_id.as_ref(),
                     request.channel_id.as_ref(),
                     gateway_height,
+                    include_proof == IncludeProof::Yes,
                 )
                 .await
                 .map_err(|e| Error::query(format!("Failed to query channel: {}", e)))?;
