@@ -319,3 +319,82 @@ fn metric_type(o: &Object) -> ibc_telemetry::state::WorkerType {
         Object::CrossChainQuery(_) => WorkerType::CrossChainQuery,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        chain::{cardano::CardanoConfig, handle::BaseChainHandle, tracking::TrackingId},
+        config::ChainConfig,
+        event::{source::EventBatch, IbcEventWithHeight},
+        object::Packet,
+        supervisor::collect_events,
+        util::task::{spawn_background_task, Next},
+    };
+    use ibc_relayer_types::{
+        core::{
+            ics04_channel::{events::SendPacket, packet, timeout::TimeoutHeight},
+            ics24_host::identifier::{ChannelId, PortId},
+        },
+        events::IbcEvent,
+        timestamp::Timestamp,
+    };
+
+    #[test]
+    fn cardano_sends_reach_the_existing_route_when_discovery_is_offline() {
+        let cardano = CardanoConfig::default();
+        let id = cardano.id.clone();
+        let mut config = Config::default();
+        config.mode.packets.enabled = true;
+        config.chains.push(ChainConfig::Cardano(cardano));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        drop(rx);
+        let source = BaseChainHandle::new(id.clone(), tx);
+        let path = Object::Packet(Packet {
+            src_chain_id: id.clone(),
+            dst_chain_id: ChainId::from_string("cosmos-1"),
+            src_port_id: PortId::transfer(),
+            src_channel_id: ChannelId::new(0),
+        });
+        let mut workers = WorkerMap::new();
+        let task = spawn_background_task::<String>(
+            tracing::Span::none(),
+            Some(std::time::Duration::from_millis(10)),
+            || Ok(Next::Continue),
+        );
+        let worker = WorkerHandle::new(WorkerId::new(1), path.clone(), None, None, vec![task]);
+        workers.workers.insert(path.clone(), worker);
+        // The last eight delayed sends in the local stress test spanned four blocks.
+        for offset in 0..4 {
+            let height = Height::new(0, 6418 + offset).unwrap();
+            let events = (34 + 2 * offset..36 + 2 * offset)
+                .map(|sequence| {
+                    IbcEventWithHeight::new(
+                        IbcEvent::SendPacket(SendPacket {
+                            packet: packet::Packet {
+                                sequence: sequence.into(),
+                                source_port: PortId::transfer(),
+                                source_channel: ChannelId::new(0),
+                                destination_port: PortId::transfer(),
+                                destination_channel: ChannelId::new(7),
+                                data: vec![1],
+                                timeout_height: TimeoutHeight::Never,
+                                timeout_timestamp: Timestamp::from_nanoseconds(200_000_000_000)
+                                    .unwrap(),
+                            },
+                        }),
+                        height,
+                    )
+                })
+                .collect();
+            let batch = EventBatch {
+                chain_id: id.clone(),
+                height,
+                events,
+                tracking_id: TrackingId::new_static("sends"),
+            };
+            let collected = collect_events(&config, &workers, &source, &batch);
+            assert_eq!(collected.per_object[&path], batch.events);
+        }
+    }
+}

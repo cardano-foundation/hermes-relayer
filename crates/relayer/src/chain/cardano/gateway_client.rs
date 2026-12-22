@@ -185,6 +185,8 @@ pub const MAX_TENDERMINT_UPDATE_TX_CHAIN_LENGTH: usize = 100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltIbcTxKind {
     Singleton,
+    ReceiveNoop,
+    AcknowledgementNoop,
     TendermintUpdateChain,
     LegacyTendermintUpdateStep,
 }
@@ -1152,16 +1154,36 @@ impl GatewayClient {
         channel_id: &str,
         query_height: Option<Height>,
     ) -> Result<Vec<u8>, Error> {
-        let mut client = ChannelQueryClient::new(self.proof_channel.clone());
+        self.query_channel_with_proof(port_id, channel_id, query_height, true)
+            .await
+    }
 
-        let request = Self::request_with_query_height(
+    fn channel_request(
+        port_id: &str,
+        channel_id: &str,
+        query_height: Option<Height>,
+        include_proof: bool,
+    ) -> Result<tonic::Request<QueryChannelRequest>, Error> {
+        let mut request = Self::request_with_query_height(
             QueryChannelRequest {
                 port_id: port_id.to_string(),
                 channel_id: channel_id.to_string(),
             },
             query_height,
         )?;
+        Self::set_include_proof(&mut request, include_proof);
+        Ok(request)
+    }
 
+    pub async fn query_channel_with_proof(
+        &self,
+        port_id: &str,
+        channel_id: &str,
+        query_height: Option<Height>,
+        include_proof: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let mut client = ChannelQueryClient::new(self.proof_channel.clone());
+        let request = Self::channel_request(port_id, channel_id, query_height, include_proof)?;
         let response = client.channel(request).await?.into_inner();
 
         Ok(prost::Message::encode_to_vec(&response))
@@ -1644,9 +1666,11 @@ impl GatewayClient {
             }
 
             // IBC Packet messages
-            "/ibc.core.channel.v1.MsgRecvPacket" => self.build_recv_packet_tx(message_data).await,
+            "/ibc.core.channel.v1.MsgRecvPacket" => {
+                return self.build_recv_packet_tx(message_data).await
+            }
             "/ibc.core.channel.v1.MsgAcknowledgement" => {
-                self.build_acknowledgement_tx(message_data).await
+                return self.build_acknowledgement_tx(message_data).await
             }
             "/ibc.core.channel.v1.MsgTimeout" => self.build_timeout_tx(message_data).await,
             "/ibc.core.channel.v1.MsgTimeoutOnClose" => {
@@ -2261,7 +2285,7 @@ impl GatewayClient {
         "MsgChannelUpgradeFlush"
     );
 
-    async fn build_recv_packet_tx(&self, message_data: Vec<u8>) -> Result<UnsignedTx, Error> {
+    async fn build_recv_packet_tx(&self, message_data: Vec<u8>) -> Result<BuiltIbcTx, Error> {
         use super::generated::ibc::core::channel::v1::MsgRecvPacket;
         use prost::Message;
 
@@ -2278,7 +2302,25 @@ impl GatewayClient {
         let request = tonic::Request::new(msg);
 
         let response = client.recv_packet(request).await?.into_inner();
+        Self::receive_build(response, sequence)
+    }
 
+    fn receive_build(
+        response: super::generated::ibc::core::channel::v1::MsgRecvPacketResponse,
+        sequence: u64,
+    ) -> Result<BuiltIbcTx, Error> {
+        use super::generated::ibc::core::channel::v1::ResponseResultType;
+        match ResponseResultType::try_from(response.result) {
+            Ok(ResponseResultType::Noop) if response.unsigned_tx.is_none() => {
+                return Ok(BuiltIbcTx {
+                    transactions: vec![],
+                    kind: BuiltIbcTxKind::ReceiveNoop,
+                    rebuild_after_submission: false,
+                });
+            }
+            Ok(ResponseResultType::Unspecified | ResponseResultType::Success) => {}
+            _ => return Err(Error::Transaction("Invalid RecvPacket result".into())),
+        }
         let unsigned_tx_any = response.unsigned_tx.ok_or_else(|| {
             Error::Transaction("No unsigned_tx in RecvPacket response".to_string())
         })?;
@@ -2292,17 +2334,21 @@ impl GatewayClient {
             sequence
         );
 
-        Ok(UnsignedTx {
-            cbor_hex,
-            description: packet_transaction_description(
-                &unsigned_tx_any.type_url,
-                "MsgRecvPacket",
-                sequence,
-            )?,
+        Ok(BuiltIbcTx {
+            transactions: vec![UnsignedTx {
+                cbor_hex,
+                description: packet_transaction_description(
+                    &unsigned_tx_any.type_url,
+                    "MsgRecvPacket",
+                    sequence,
+                )?,
+            }],
+            kind: BuiltIbcTxKind::Singleton,
+            rebuild_after_submission: false,
         })
     }
 
-    async fn build_acknowledgement_tx(&self, message_data: Vec<u8>) -> Result<UnsignedTx, Error> {
+    async fn build_acknowledgement_tx(&self, message_data: Vec<u8>) -> Result<BuiltIbcTx, Error> {
         use super::generated::ibc::core::channel::v1::MsgAcknowledgement;
         use prost::Message;
 
@@ -2321,6 +2367,25 @@ impl GatewayClient {
 
         let response = client.acknowledgement(request).await?.into_inner();
 
+        Self::acknowledgement_build(response, sequence)
+    }
+
+    fn acknowledgement_build(
+        response: super::generated::ibc::core::channel::v1::MsgAcknowledgementResponse,
+        sequence: u64,
+    ) -> Result<BuiltIbcTx, Error> {
+        use super::generated::ibc::core::channel::v1::ResponseResultType;
+        match ResponseResultType::try_from(response.result) {
+            Ok(ResponseResultType::Noop) if response.unsigned_tx.is_none() => {
+                return Ok(BuiltIbcTx {
+                    transactions: vec![],
+                    kind: BuiltIbcTxKind::AcknowledgementNoop,
+                    rebuild_after_submission: false,
+                });
+            }
+            Ok(ResponseResultType::Unspecified | ResponseResultType::Success) => {}
+            _ => return Err(Error::Transaction("Invalid Acknowledgement result".into())),
+        }
         let unsigned_tx_any = response.unsigned_tx.ok_or_else(|| {
             Error::Transaction("No unsigned_tx in Acknowledgement response".to_string())
         })?;
@@ -2334,13 +2399,17 @@ impl GatewayClient {
             sequence
         );
 
-        Ok(UnsignedTx {
-            cbor_hex,
-            description: packet_transaction_description(
-                &unsigned_tx_any.type_url,
-                "MsgAcknowledgement",
-                sequence,
-            )?,
+        Ok(BuiltIbcTx {
+            transactions: vec![UnsignedTx {
+                cbor_hex,
+                description: packet_transaction_description(
+                    &unsigned_tx_any.type_url,
+                    "MsgAcknowledgement",
+                    sequence,
+                )?,
+            }],
+            kind: BuiltIbcTxKind::Singleton,
+            rebuild_after_submission: false,
         })
     }
 
@@ -2969,6 +3038,61 @@ fn packet_transaction_description(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn acknowledgement_noop_requires_an_explicit_result_and_no_transaction() {
+        use super::super::generated::ibc::core::channel::v1::{
+            MsgAcknowledgementResponse, ResponseResultType,
+        };
+        let mut response = MsgAcknowledgementResponse::default();
+        let build = super::GatewayClient::acknowledgement_build;
+        assert!(build(response.clone(), 7).is_err());
+        response.result = ResponseResultType::Noop as i32;
+        let noop = build(response.clone(), 7).unwrap();
+        assert_eq!(noop.kind, super::BuiltIbcTxKind::AcknowledgementNoop);
+        assert!(noop.transactions.is_empty());
+        response.unsigned_tx = Some(prost_types::Any {
+            type_url: String::new(),
+            value: b"42".to_vec(),
+        });
+        assert!(build(response.clone(), 7).is_err());
+        response.result = ResponseResultType::Success as i32;
+        assert_eq!(
+            build(response, 7).unwrap().kind,
+            super::BuiltIbcTxKind::Singleton
+        );
+    }
+
+    #[test]
+    fn only_explicit_receive_noop_can_omit_the_transaction() {
+        use super::super::generated::ibc::core::channel::v1::{
+            MsgRecvPacketResponse, ResponseResultType,
+        };
+        let mut response = MsgRecvPacketResponse::default();
+        assert!(super::GatewayClient::receive_build(response.clone(), 7).is_err());
+        response.result = ResponseResultType::Noop as i32;
+        let noop = super::GatewayClient::receive_build(response.clone(), 7).unwrap();
+        assert_eq!(noop.kind, super::BuiltIbcTxKind::ReceiveNoop);
+        assert!(noop.transactions.is_empty());
+
+        response.unsigned_tx = Some(prost_types::Any {
+            type_url: String::new(),
+            value: b"42".to_vec(),
+        });
+        assert!(super::GatewayClient::receive_build(response.clone(), 7).is_err());
+        for invalid in [ResponseResultType::Failure as i32, 99] {
+            response.result = invalid;
+            assert!(super::GatewayClient::receive_build(response.clone(), 7).is_err());
+        }
+        response.result = ResponseResultType::Unspecified as i32;
+        assert_eq!(
+            super::GatewayClient::receive_build(response, 7)
+                .unwrap()
+                .transactions
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn accepted_status_uses_exact_ledger_nanoseconds_and_fails_closed() {
         let mut metadata = tonic::metadata::MetadataMap::new();
         assert!(super::GatewayClient::accepted_status(123, &metadata).is_err());
@@ -2991,9 +3115,13 @@ mod tests {
         for include_proof in [true, false] {
             let height =
                 ibc_relayer_types::core::ics02_client::height::Height::new(0, 123).unwrap();
-            let mut request =
-                super::GatewayClient::request_with_query_height((), Some(height)).unwrap();
-            super::GatewayClient::set_include_proof(&mut request, include_proof);
+            let request = super::GatewayClient::channel_request(
+                "transfer",
+                "channel-0",
+                Some(height),
+                include_proof,
+            )
+            .unwrap();
             assert_eq!(
                 request.metadata().get("x-cosmos-block-height").unwrap(),
                 "123"

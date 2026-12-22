@@ -3862,6 +3862,14 @@ impl SigningIntent {
         self.operation == "/ibc.core.channel.v1.MsgRecvPacket" && self.uses_packet_lanes()
     }
 
+    pub(super) fn is_successful_transfer_acknowledgement(&self) -> bool {
+        matches!(
+            self.operation.as_str(),
+            "/ibc.core.channel.v1.MsgAcknowledgement" | "PacketAcknowledgementBatch"
+        ) && self.uses_packet_lanes()
+            && self.acknowledgement.as_deref() == Some(br#"{"result":"AQ=="}"#)
+    }
+
     pub fn acknowledgement_batch(
         messages: &[ibc_proto::google::protobuf::Any],
         signer: &str,
