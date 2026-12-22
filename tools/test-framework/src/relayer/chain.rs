@@ -404,6 +404,13 @@ where
         self.value().query_packet_events(request)
     }
 
+    fn query_packet_delay(
+        &self,
+        request: QueryPacketDelayRequest,
+    ) -> Result<std::time::Duration, Error> {
+        self.value().query_packet_delay(request)
+    }
+
     fn query_host_consensus_state(
         &self,
         request: QueryHostConsensusStateRequest,

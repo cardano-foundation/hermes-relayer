@@ -16,7 +16,7 @@ use crate::chain::tracking::TrackingId;
 use crate::error::Error;
 use crate::event::IbcEventWithHeight;
 use crate::link::error::LinkError;
-use crate::link::operational_data::{OperationalData, TrackedEvents};
+use crate::link::operational_data::{OperationalData, OperationalDataTarget, TrackedEvents};
 use crate::link::packet_events::{
     query_packet_events_with, query_send_packet_events, query_write_ack_events,
 };
@@ -34,23 +34,39 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     pub(crate) fn fetch_scheduled_operational_data(
         &self,
     ) -> Result<Option<OperationalData>, LinkError> {
-        if let Some(odata) = self.src_operational_data.pop_front() {
-            Ok(Some(wait_for_conn_delay(
-                odata,
+        let (queue, operation) = if let Some(op) = self.src_operational_data.pop_front() {
+            (&self.src_operational_data, op)
+        } else if let Some(op) = self.dst_operational_data.pop_front() {
+            (&self.dst_operational_data, op)
+        } else {
+            return Ok(None);
+        };
+        loop {
+            match self.cardano_delay_remaining(&operation) {
+                Ok(Some(delay)) if delay.is_zero() => return Ok(Some(operation)),
+                Ok(Some(delay)) => thread::sleep(delay.min(Duration::from_secs(30))),
+                Err(error) => {
+                    queue.push_front(operation);
+                    return Err(error);
+                }
+                Ok(None) => break,
+            }
+        }
+        match operation.target {
+            OperationalDataTarget::Source => wait_for_conn_delay(
+                operation,
                 &|| self.src_time_latest(),
                 &|| self.src_max_block_time(),
                 &|| self.src_latest_height(),
-            )?))
-        } else if let Some(odata) = self.dst_operational_data.pop_front() {
-            Ok(Some(wait_for_conn_delay(
-                odata,
+            ),
+            OperationalDataTarget::Destination => wait_for_conn_delay(
+                operation,
                 &|| self.dst_time_latest(),
                 &|| self.dst_max_block_time(),
                 &|| self.dst_latest_height(),
-            )?))
-        } else {
-            Ok(None)
+            ),
         }
+        .map(Some)
     }
 
     /// Given a vector of [`OperationalData`], this method proceeds to relaying

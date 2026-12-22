@@ -387,6 +387,11 @@ where
                             self.query_packet_events(request, reply_to)?
                         },
 
+                        ChainRequest::QueryPacketDelay { request, reply_to } => {
+                            let result = self.chain.query_packet_delay(request);
+                            reply_to.send(result).map_err(Error::send)?;
+                        },
+
                         ChainRequest::QueryHostConsensusState { request, reply_to } => {
                             self.query_host_consensus_state(request, reply_to)?
                         },

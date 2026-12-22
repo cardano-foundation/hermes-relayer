@@ -523,6 +523,14 @@ impl From<QueryNextSequenceReceiveRequest> for RawQueryNextSequenceReceiveReques
     }
 }
 
+/// A Tendermint consensus height on the current Cardano connection.
+#[derive(Clone, Debug)]
+pub struct QueryPacketDelayRequest {
+    pub connection_id: ConnectionId,
+    pub client_id: ClientId,
+    pub proof_height: Height,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueryHostConsensusStateRequest {
     pub height: QueryHeight,

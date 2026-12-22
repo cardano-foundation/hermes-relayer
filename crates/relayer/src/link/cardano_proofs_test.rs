@@ -14,9 +14,7 @@ use ibc_relayer_types::clients::ics07_tendermint::{
     header::Header as TmHeader,
 };
 use ibc_relayer_types::core::ics02_client::{
-    events::{Attributes, NewBlock, UpdateClient},
-    header::AnyHeader,
-    trust_threshold::TrustThreshold,
+    events::NewBlock, header::AnyHeader, trust_threshold::TrustThreshold,
 };
 use ibc_relayer_types::core::ics04_channel::timeout::TimeoutHeight;
 use ibc_relayer_types::core::ics23_commitment::{
@@ -26,7 +24,6 @@ use ibc_relayer_types::core::ics24_host::identifier::ChainId;
 use prost::Message;
 
 use crate::chain::handle::{BaseChainHandle, ChainRequest};
-use crate::chain::requests::QueryTxRequest;
 use crate::client_state::AnyClientState;
 use crate::consensus_state::AnyConsensusState;
 use crate::error::Error;
@@ -89,8 +86,8 @@ struct State {
     queries: Vec<(Height, Sequence)>,
     updates: Vec<Height>,
     packets: Vec<Vec<Any>>,
-    processed_time: u64,
-    processed_height: u64,
+    remaining: Option<Duration>,
+    delay_queries: Vec<Height>,
     pause_header: Option<(
         crossbeam_channel::Sender<Height>,
         crossbeam_channel::Receiver<()>,
@@ -110,8 +107,8 @@ impl Default for State {
             queries: vec![],
             updates: vec![],
             packets: vec![],
-            processed_time: 99,
-            processed_height: 99,
+            remaining: Some(Duration::from_secs(9)),
+            delay_queries: vec![],
             pause_header: None,
         }
     }
@@ -308,34 +305,17 @@ fn runtime(
                     state.packets.push(tracked_msgs.msgs);
                     reply_to.send(Ok(vec![])).unwrap();
                 }
-                ChainRequest::QueryPacketEventDataFromTxs {
-                    request: QueryTxRequest::Client(request),
-                    reply_to,
-                } => {
+                ChainRequest::QueryPacketDelay { request, reply_to } => {
+                    assert!(!source, "only query the Cardano ledger");
+                    assert_eq!(request.client_id.as_str(), "07-tendermint-0");
+                    assert_eq!(request.connection_id, ConnectionId::new(0));
+                    state.delay_queries.push(request.proof_height);
                     reply_to
-                        .send(Ok(vec![IbcEventWithHeight::new(
-                            IbcEvent::UpdateClient(UpdateClient::from(Attributes {
-                                client_id: request.client_id,
-                                client_type: ClientType::Tendermint,
-                                consensus_height: request.consensus_height,
-                            })),
-                            height(state.processed_height),
-                        )]))
-                        .unwrap();
-                }
-                ChainRequest::QueryHostConsensusState { request, reply_to } => {
-                    let seconds = match request.height {
-                        QueryHeight::Specific(h) if h == height(state.processed_height) => {
-                            state.processed_time
-                        }
-                        _ => 100,
-                    };
-                    reply_to
-                        .send(Ok(AnyConsensusState::Tendermint(TmConsensusState::new(
-                            CommitmentRoot::from_bytes(&[1; 32]),
-                            tendermint::Time::from_unix_timestamp(seconds as i64, 0).unwrap(),
-                            tendermint::Hash::Sha256([2; 32]),
-                        ))))
+                        .send(
+                            state
+                                .remaining
+                                .ok_or_else(|| Error::query("Gateway unavailable".into())),
+                        )
                         .unwrap();
                 }
                 unexpected => panic!("unexpected proof-selection request: {unexpected:?}"),
@@ -568,6 +548,61 @@ fn stale_roots_frozen_clients_discovery_failures_and_future_events_are_not_reuse
 }
 
 #[test]
+fn cardano_delay_uses_the_exact_consensus_record_for_fresh_and_retained_proofs() {
+    for (fresh, acknowledgement) in [(true, false), (false, true)] {
+        let fixture = Fixture::new();
+        if !fresh {
+            let mut state = fixture.state.lock().unwrap();
+            state.retained.insert(height(9), 95);
+            state.retained.insert(height(12), 96);
+        }
+        let op = operation(1, 8, acknowledgement, Duration::from_secs(10));
+        fixture.path.schedule_operational_data(op).unwrap();
+        let fetch = || fixture.path.try_fetch_scheduled_operational_data();
+        assert!(fetch().unwrap().1.is_empty());
+        fixture.state.lock().unwrap().remaining = None;
+        assert!(fetch().is_err());
+        assert_eq!(fixture.path.dst_operational_data.len(), 1);
+        fixture.state.lock().unwrap().remaining = Some(Duration::ZERO);
+        assert_eq!(fetch().unwrap().1.len(), 1);
+        {
+            let state = fixture.state.lock().unwrap();
+            assert_eq!(state.updates.len(), usize::from(fresh));
+            assert_eq!(state.delay_queries, vec![height(9); 3]);
+        }
+        fixture.finish();
+    }
+}
+
+#[test]
+fn timeout_waits_on_cardano_as_source_and_zero_delay_skips_the_query() {
+    let mut fixture = Fixture::new();
+    fixture.path.channel = fixture.path.channel.flipped();
+    let mut timeout = operation(1, 4, false, Duration::from_secs(10));
+    timeout.target = OperationalDataTarget::Source;
+    // A route that originally had zero delay can acquire one after upgrading.
+    fixture.path.independent_source_submission = true;
+    fixture.path.channel.connection_delay = Duration::from_secs(10);
+    assert!(fixture.path.retry_at_height(timeout, height(3)).is_none());
+    fixture.path.execute_schedule().unwrap();
+    assert_eq!(fixture.path.src_operational_data.len(), 1);
+    fixture.state.lock().unwrap().remaining = Some(Duration::ZERO);
+    assert!(fixture
+        .path
+        .fetch_scheduled_operational_data()
+        .unwrap()
+        .is_some());
+    let mut immediate = operation(1, 4, false, Duration::ZERO);
+    immediate.target = OperationalDataTarget::Source;
+    assert!(fixture.path.delay_elapsed(&immediate).unwrap());
+    assert_eq!(
+        fixture.state.lock().unwrap().delay_queries,
+        vec![height(5); 2]
+    );
+    fixture.finish();
+}
+
+#[test]
 fn delayed_work_cannot_borrow_another_roots_elapsed_delay() {
     let fixture = Fixture::new();
     fixture
@@ -576,21 +611,15 @@ fn delayed_work_cannot_borrow_another_roots_elapsed_delay() {
         .unwrap()
         .retained
         .insert(height(25), 95);
-    let mut original = operation(1, 8, false, Duration::from_secs(10));
-    original.set_update_height(height(1));
-    original.set_scheduled_time(fixture.path.dst_time_latest().unwrap() - Duration::from_secs(20));
+    let original = operation(1, 8, false, Duration::from_secs(10));
     let mut ready = VecDeque::from([original.clone()]);
     fixture.path.reuse_cardano_proof_heights(&mut ready);
     assert_eq!(ready[0].proofs_height, original.proofs_height);
     assert_eq!(ready[0].batch[0].msg, original.batch[0].msg);
-    {
-        let mut state = fixture.state.lock().unwrap();
-        state.processed_time = 70;
-        state.processed_height = 100;
-    }
+    fixture.state.lock().unwrap().remaining = None;
     fixture.path.reuse_cardano_proof_heights(&mut ready);
     assert_eq!(ready[0].proofs_height, original.proofs_height);
-    fixture.state.lock().unwrap().processed_height = 90;
+    fixture.state.lock().unwrap().remaining = Some(Duration::ZERO);
     fixture.path.reuse_cardano_proof_heights(&mut ready);
     assert_eq!(ready[0].proofs_height, height(24));
     fixture.finish();
