@@ -185,6 +185,7 @@ pub const MAX_TENDERMINT_UPDATE_TX_CHAIN_LENGTH: usize = 100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltIbcTxKind {
     Singleton,
+    ReceiveNoop,
     TendermintUpdateChain,
     LegacyTendermintUpdateStep,
 }
@@ -1644,7 +1645,9 @@ impl GatewayClient {
             }
 
             // IBC Packet messages
-            "/ibc.core.channel.v1.MsgRecvPacket" => self.build_recv_packet_tx(message_data).await,
+            "/ibc.core.channel.v1.MsgRecvPacket" => {
+                return self.build_recv_packet_tx(message_data).await
+            }
             "/ibc.core.channel.v1.MsgAcknowledgement" => {
                 self.build_acknowledgement_tx(message_data).await
             }
@@ -2261,7 +2264,7 @@ impl GatewayClient {
         "MsgChannelUpgradeFlush"
     );
 
-    async fn build_recv_packet_tx(&self, message_data: Vec<u8>) -> Result<UnsignedTx, Error> {
+    async fn build_recv_packet_tx(&self, message_data: Vec<u8>) -> Result<BuiltIbcTx, Error> {
         use super::generated::ibc::core::channel::v1::MsgRecvPacket;
         use prost::Message;
 
@@ -2278,7 +2281,25 @@ impl GatewayClient {
         let request = tonic::Request::new(msg);
 
         let response = client.recv_packet(request).await?.into_inner();
+        Self::receive_build(response, sequence)
+    }
 
+    fn receive_build(
+        response: super::generated::ibc::core::channel::v1::MsgRecvPacketResponse,
+        sequence: u64,
+    ) -> Result<BuiltIbcTx, Error> {
+        use super::generated::ibc::core::channel::v1::ResponseResultType;
+        match ResponseResultType::try_from(response.result) {
+            Ok(ResponseResultType::Noop) if response.unsigned_tx.is_none() => {
+                return Ok(BuiltIbcTx {
+                    transactions: vec![],
+                    kind: BuiltIbcTxKind::ReceiveNoop,
+                    rebuild_after_submission: false,
+                });
+            }
+            Ok(ResponseResultType::Unspecified | ResponseResultType::Success) => {}
+            _ => return Err(Error::Transaction("Invalid RecvPacket result".into())),
+        }
         let unsigned_tx_any = response.unsigned_tx.ok_or_else(|| {
             Error::Transaction("No unsigned_tx in RecvPacket response".to_string())
         })?;
@@ -2292,13 +2313,17 @@ impl GatewayClient {
             sequence
         );
 
-        Ok(UnsignedTx {
-            cbor_hex,
-            description: packet_transaction_description(
-                &unsigned_tx_any.type_url,
-                "MsgRecvPacket",
-                sequence,
-            )?,
+        Ok(BuiltIbcTx {
+            transactions: vec![UnsignedTx {
+                cbor_hex,
+                description: packet_transaction_description(
+                    &unsigned_tx_any.type_url,
+                    "MsgRecvPacket",
+                    sequence,
+                )?,
+            }],
+            kind: BuiltIbcTxKind::Singleton,
+            rebuild_after_submission: false,
         })
     }
 
@@ -2968,6 +2993,37 @@ fn packet_transaction_description(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_explicit_receive_noop_can_omit_the_transaction() {
+        use super::super::generated::ibc::core::channel::v1::{
+            MsgRecvPacketResponse, ResponseResultType,
+        };
+        let mut response = MsgRecvPacketResponse::default();
+        assert!(super::GatewayClient::receive_build(response.clone(), 7).is_err());
+        response.result = ResponseResultType::Noop as i32;
+        let noop = super::GatewayClient::receive_build(response.clone(), 7).unwrap();
+        assert_eq!(noop.kind, super::BuiltIbcTxKind::ReceiveNoop);
+        assert!(noop.transactions.is_empty());
+
+        response.unsigned_tx = Some(prost_types::Any {
+            type_url: String::new(),
+            value: b"42".to_vec(),
+        });
+        assert!(super::GatewayClient::receive_build(response.clone(), 7).is_err());
+        for invalid in [ResponseResultType::Failure as i32, 99] {
+            response.result = invalid;
+            assert!(super::GatewayClient::receive_build(response.clone(), 7).is_err());
+        }
+        response.result = ResponseResultType::Unspecified as i32;
+        assert_eq!(
+            super::GatewayClient::receive_build(response, 7)
+                .unwrap()
+                .transactions
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn accepted_status_uses_exact_ledger_nanoseconds_and_fails_closed() {
         let mut metadata = tonic::metadata::MetadataMap::new();
