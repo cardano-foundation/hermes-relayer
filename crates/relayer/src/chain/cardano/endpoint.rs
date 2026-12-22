@@ -885,13 +885,9 @@ impl CardanoChainEndpoint {
         if direct_signing_intent.uses_packet_lanes() {
             let included = submit_packet_with_maintenance(
                 &direct_signing_intent,
-                || async {
+                || {
                     self.gateway_client
                         .build_ibc_tx(message_type_url, message_value.to_vec())
-                        .await
-                        .map_err(|error| {
-                            Error::send_tx(format!("Failed to build packet transaction: {error}"))
-                        })
                 },
                 |unsigned, intent| async move {
                     self.sign_submit_until_included(&unsigned, &intent)
@@ -4351,7 +4347,19 @@ fn cardano_latest_height_unhealthy_error(
     }
 }
 
-// Rebuild only after the preceding transaction has been observed on the ledger.
+fn receive_inputs_busy(error: &super::error::Error) -> bool {
+    let super::error::Error::GatewayStatus {
+        code: tonic::Code::Unavailable,
+        message,
+    } = error
+    else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(message)
+        .is_ok_and(|v| v["error"]["code"] == "PACKET_INPUTS_BUSY")
+}
+
+// After submitting maintenance, rebuild only once it has been observed on the ledger.
 // The submit callback includes independent authorization and inclusion tracking.
 async fn submit_packet_with_maintenance<B, BF, S, SF>(
     original: &SigningIntent,
@@ -4360,14 +4368,34 @@ async fn submit_packet_with_maintenance<B, BF, S, SF>(
 ) -> Result<TxSubmitResponse, Error>
 where
     B: FnMut() -> BF,
-    BF: std::future::Future<Output = Result<BuiltIbcTx, Error>>,
+    BF: std::future::Future<Output = Result<BuiltIbcTx, super::error::Error>>,
     S: FnMut(UnsignedTx, SigningIntent) -> SF,
     SF: std::future::Future<Output = Result<TxSubmitResponse, Error>>,
 {
     let mut initializations = 0;
     let mut consolidations = 0;
+    let mut busy_retries = 0;
     loop {
-        let mut built = build().await?;
+        // A reservation conflict occurs before signing. Never retry submission or
+        // observation here, since the transaction could already be on chain.
+        let mut built = match build().await {
+            Ok(built) => built,
+            Err(error)
+                if original.is_transfer_receive()
+                    && busy_retries < 30
+                    && receive_inputs_busy(&error) =>
+            {
+                busy_retries += 1;
+                tracing::info!(busy_retries, "Retrying Cardano receive with fresh inputs");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+            Err(error) => {
+                return Err(Error::send_tx(format!(
+                    "Failed to build packet transaction: {error}"
+                )))
+            }
+        };
         if built.kind != BuiltIbcTxKind::Singleton
             || built.transactions.len() != 1
             || built.rebuild_after_submission
@@ -4721,6 +4749,48 @@ mod tests {
             }],
             kind: BuiltIbcTxKind::Singleton,
             rebuild_after_submission: false,
+        }
+    }
+
+    fn busy_inputs() -> super::super::error::Error {
+        tonic::Status::unavailable(r#"{"error":{"code":"PACKET_INPUTS_BUSY"}}"#).into()
+    }
+
+    #[tokio::test]
+    async fn retry_busy_receive_before_signing_but_never_retry_an_ambiguous_submission() {
+        let builds = std::cell::Cell::new(0);
+        let submissions = std::cell::Cell::new(0);
+        let result = submit_packet_with_maintenance(
+            &receive_intent("transfer", 1),
+            || async {
+                builds.set(builds.get() + 1);
+                if builds.get() == 1 {
+                    return Err(busy_inputs());
+                }
+                Ok(packet_build("MsgRecvPacket"))
+            },
+            |_, _| async {
+                submissions.set(submissions.get() + 1);
+                Err(Error::send_tx("observation failed".into()))
+            },
+        )
+        .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("observation failed"));
+        assert_eq!((builds.get(), submissions.get()), (2, 1));
+    }
+
+    #[test]
+    fn busy_receive_requires_both_the_status_and_the_gateway_code() {
+        assert!(receive_inputs_busy(&busy_inputs()));
+        for status in [
+            tonic::Status::unavailable("PACKET_INPUTS_BUSY"),
+            tonic::Status::unavailable(r#"{"error":{"code":"HISTORY_NOT_READY"}}"#),
+            tonic::Status::internal(r#"{"error":{"code":"PACKET_INPUTS_BUSY"}}"#),
+        ] {
+            assert!(!receive_inputs_busy(&status.into()));
         }
     }
 
