@@ -1153,16 +1153,36 @@ impl GatewayClient {
         channel_id: &str,
         query_height: Option<Height>,
     ) -> Result<Vec<u8>, Error> {
-        let mut client = ChannelQueryClient::new(self.proof_channel.clone());
+        self.query_channel_with_proof(port_id, channel_id, query_height, true)
+            .await
+    }
 
-        let request = Self::request_with_query_height(
+    fn channel_request(
+        port_id: &str,
+        channel_id: &str,
+        query_height: Option<Height>,
+        include_proof: bool,
+    ) -> Result<tonic::Request<QueryChannelRequest>, Error> {
+        let mut request = Self::request_with_query_height(
             QueryChannelRequest {
                 port_id: port_id.to_string(),
                 channel_id: channel_id.to_string(),
             },
             query_height,
         )?;
+        Self::set_include_proof(&mut request, include_proof);
+        Ok(request)
+    }
 
+    pub async fn query_channel_with_proof(
+        &self,
+        port_id: &str,
+        channel_id: &str,
+        query_height: Option<Height>,
+        include_proof: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let mut client = ChannelQueryClient::new(self.proof_channel.clone());
+        let request = Self::channel_request(port_id, channel_id, query_height, include_proof)?;
         let response = client.channel(request).await?.into_inner();
 
         Ok(prost::Message::encode_to_vec(&response))
@@ -3047,9 +3067,13 @@ mod tests {
         for include_proof in [true, false] {
             let height =
                 ibc_relayer_types::core::ics02_client::height::Height::new(0, 123).unwrap();
-            let mut request =
-                super::GatewayClient::request_with_query_height((), Some(height)).unwrap();
-            super::GatewayClient::set_include_proof(&mut request, include_proof);
+            let request = super::GatewayClient::channel_request(
+                "transfer",
+                "channel-0",
+                Some(height),
+                include_proof,
+            )
+            .unwrap();
             assert_eq!(
                 request.metadata().get("x-cosmos-block-height").unwrap(),
                 "123"
