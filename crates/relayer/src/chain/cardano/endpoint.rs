@@ -336,9 +336,9 @@ fn ensure_tendermint_phase_actions(
     actions: &[ValidatedTendermintSessionAction],
 ) -> Result<(), Error> {
     match kind {
-        BuiltIbcTxKind::ReceiveNoop => {
+        BuiltIbcTxKind::ReceiveNoop | BuiltIbcTxKind::AcknowledgementNoop => {
             return Err(Error::send_tx(
-                "A receive no-op cannot authorize a client update".into(),
+                "A packet no-op cannot authorize a client update".into(),
             ));
         }
         BuiltIbcTxKind::Singleton => {
@@ -4418,6 +4418,14 @@ where
                 )))
             }
         };
+        if original.is_successful_transfer_acknowledgement()
+            && built.kind == BuiltIbcTxKind::AcknowledgementNoop
+            && built.transactions.is_empty()
+            && !built.rebuild_after_submission
+        {
+            tracing::info!("Skipping previously cleared Cardano acknowledgement");
+            return Ok(None);
+        }
         if original.is_transfer_receive()
             && built.kind == BuiltIbcTxKind::ReceiveNoop
             && built.transactions.is_empty()
@@ -4845,7 +4853,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_noop_cannot_skip_an_acknowledgement() {
+    async fn retry_submits_only_the_outstanding_acknowledgement() {
+        let mut submitted = Vec::new();
+        for sequence in [1, 2] {
+            let ack = acknowledgement("transfer", sequence);
+            let intent =
+                SigningIntent::ibc(&ack.type_url, &ack.value, &packet_signer(), 0).unwrap();
+            let result = submit_packet_with_maintenance(
+                &intent,
+                || async {
+                    if sequence == 1 {
+                        Ok(BuiltIbcTx {
+                            transactions: vec![],
+                            kind: BuiltIbcTxKind::AcknowledgementNoop,
+                            rebuild_after_submission: false,
+                        })
+                    } else {
+                        Ok(packet_build("MsgAcknowledgement"))
+                    }
+                },
+                |_, _| {
+                    submitted.push(sequence);
+                    async { Ok(submitted_at(Some(height(42)))) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.is_some(), sequence == 2);
+        }
+        assert_eq!(submitted, [2]);
+    }
+
+    #[tokio::test]
+    async fn a_receive_noop_cannot_skip_an_acknowledgement() {
         let ack = acknowledgement("transfer", 1);
         let intent = SigningIntent::ibc(&ack.type_url, &ack.value, &packet_signer(), 0).unwrap();
         let result = submit_packet_with_maintenance(

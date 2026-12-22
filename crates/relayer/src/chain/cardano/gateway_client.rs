@@ -186,6 +186,7 @@ pub const MAX_TENDERMINT_UPDATE_TX_CHAIN_LENGTH: usize = 100;
 pub enum BuiltIbcTxKind {
     Singleton,
     ReceiveNoop,
+    AcknowledgementNoop,
     TendermintUpdateChain,
     LegacyTendermintUpdateStep,
 }
@@ -1669,7 +1670,7 @@ impl GatewayClient {
                 return self.build_recv_packet_tx(message_data).await
             }
             "/ibc.core.channel.v1.MsgAcknowledgement" => {
-                self.build_acknowledgement_tx(message_data).await
+                return self.build_acknowledgement_tx(message_data).await
             }
             "/ibc.core.channel.v1.MsgTimeout" => self.build_timeout_tx(message_data).await,
             "/ibc.core.channel.v1.MsgTimeoutOnClose" => {
@@ -2347,7 +2348,7 @@ impl GatewayClient {
         })
     }
 
-    async fn build_acknowledgement_tx(&self, message_data: Vec<u8>) -> Result<UnsignedTx, Error> {
+    async fn build_acknowledgement_tx(&self, message_data: Vec<u8>) -> Result<BuiltIbcTx, Error> {
         use super::generated::ibc::core::channel::v1::MsgAcknowledgement;
         use prost::Message;
 
@@ -2366,6 +2367,25 @@ impl GatewayClient {
 
         let response = client.acknowledgement(request).await?.into_inner();
 
+        Self::acknowledgement_build(response, sequence)
+    }
+
+    fn acknowledgement_build(
+        response: super::generated::ibc::core::channel::v1::MsgAcknowledgementResponse,
+        sequence: u64,
+    ) -> Result<BuiltIbcTx, Error> {
+        use super::generated::ibc::core::channel::v1::ResponseResultType;
+        match ResponseResultType::try_from(response.result) {
+            Ok(ResponseResultType::Noop) if response.unsigned_tx.is_none() => {
+                return Ok(BuiltIbcTx {
+                    transactions: vec![],
+                    kind: BuiltIbcTxKind::AcknowledgementNoop,
+                    rebuild_after_submission: false,
+                });
+            }
+            Ok(ResponseResultType::Unspecified | ResponseResultType::Success) => {}
+            _ => return Err(Error::Transaction("Invalid Acknowledgement result".into())),
+        }
         let unsigned_tx_any = response.unsigned_tx.ok_or_else(|| {
             Error::Transaction("No unsigned_tx in Acknowledgement response".to_string())
         })?;
@@ -2379,13 +2399,17 @@ impl GatewayClient {
             sequence
         );
 
-        Ok(UnsignedTx {
-            cbor_hex,
-            description: packet_transaction_description(
-                &unsigned_tx_any.type_url,
-                "MsgAcknowledgement",
-                sequence,
-            )?,
+        Ok(BuiltIbcTx {
+            transactions: vec![UnsignedTx {
+                cbor_hex,
+                description: packet_transaction_description(
+                    &unsigned_tx_any.type_url,
+                    "MsgAcknowledgement",
+                    sequence,
+                )?,
+            }],
+            kind: BuiltIbcTxKind::Singleton,
+            rebuild_after_submission: false,
         })
     }
 
@@ -3013,6 +3037,30 @@ fn packet_transaction_description(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn acknowledgement_noop_requires_an_explicit_result_and_no_transaction() {
+        use super::super::generated::ibc::core::channel::v1::{
+            MsgAcknowledgementResponse, ResponseResultType,
+        };
+        let mut response = MsgAcknowledgementResponse::default();
+        let build = super::GatewayClient::acknowledgement_build;
+        assert!(build(response.clone(), 7).is_err());
+        response.result = ResponseResultType::Noop as i32;
+        let noop = build(response.clone(), 7).unwrap();
+        assert_eq!(noop.kind, super::BuiltIbcTxKind::AcknowledgementNoop);
+        assert!(noop.transactions.is_empty());
+        response.unsigned_tx = Some(prost_types::Any {
+            type_url: String::new(),
+            value: b"42".to_vec(),
+        });
+        assert!(build(response.clone(), 7).is_err());
+        response.result = ResponseResultType::Success as i32;
+        assert_eq!(
+            build(response, 7).unwrap().kind,
+            super::BuiltIbcTxKind::Singleton
+        );
+    }
+
     #[test]
     fn only_explicit_receive_noop_can_omit_the_transaction() {
         use super::super::generated::ibc::core::channel::v1::{
