@@ -10,6 +10,9 @@ mod packet_signing;
 #[path = "signing_policy_cached.rs"]
 mod cached;
 
+#[path = "signing_policy_forwarding.rs"]
+mod forwarding;
+
 #[cfg(test)]
 #[path = "signing_policy_packet_tests.rs"]
 mod packet_tests;
@@ -114,6 +117,7 @@ pub struct TransactionSigningPolicy {
     network_id: u8,
     consensus_history_format: ConsensusHistoryFormat,
     host_upgrade_redeemer: u64,
+    forwarding: Vec<forwarding::Role>,
     limits: SigningPolicyLimits,
     protocol_addresses: HashSet<Vec<u8>>,
     scripts: HashMap<String, ScriptRoot>,
@@ -594,6 +598,7 @@ impl TransactionSigningPolicy {
                         | "cardano-ibc-compatible-v4"
                         | "cardano-ibc-compatible-v5"
                         | "cardano-ibc-compatible-v6"
+                        | forwarding::PROFILE
                 )
             ) {
                 return Err("unsupported migration profile".to_string());
@@ -793,18 +798,32 @@ impl TransactionSigningPolicy {
                 return Err("validator cache address overlaps another protocol role".into());
             }
         }
+        let forwarding = forwarding::load(
+            &manifest["migration"],
+            network_id,
+            [
+                &host_state_address,
+                &client_state.address,
+                &connection_state.address,
+                &channel_state.address,
+                &modules["transfer"].address,
+            ],
+            &scripts,
+        )?;
         // v6 removes ClaimBackup from the HostState ABI, moving UpgradeChannel
         // from constructor 14 to 13. Only the operator-pinned manifest selects it.
-        let host_upgrade_redeemer =
-            if manifest["migration"]["profile"] == "cardano-ibc-compatible-v6" {
-                13
-            } else {
-                14
-            };
+        let host_upgrade_redeemer = if !forwarding.is_empty()
+            || manifest["migration"]["profile"] == "cardano-ibc-compatible-v6"
+        {
+            13
+        } else {
+            14
+        };
         Ok(Self {
             network_id,
             consensus_history_format,
             host_upgrade_redeemer,
+            forwarding,
             limits,
             protocol_addresses,
             scripts,
@@ -1244,15 +1263,6 @@ impl TransactionSigningPolicy {
         if body.certificates.is_some() {
             return Err(reject("certificates are not authorized".to_string()));
         }
-        self.validate_withdrawals(
-            body,
-            intent,
-            requirements
-                .tendermint_session
-                .as_ref()
-                .is_some_and(|session| session.action.is_finalization()),
-            &reject,
-        )?;
         if body.auxiliary_data_hash.is_some() {
             return Err(reject("auxiliary data hash is not authorized".to_string()));
         }
@@ -1304,6 +1314,22 @@ impl TransactionSigningPolicy {
                 "transaction contains duplicate reference inputs".to_string(),
             ));
         }
+        self.validate_forwarding(
+            body,
+            tx.transaction_witness_set.redeemer.as_deref(),
+            resolved_inputs,
+            &reference_set,
+        )
+        .map_err(reject)?;
+        self.validate_withdrawals(
+            body,
+            intent,
+            requirements
+                .tendermint_session
+                .as_ref()
+                .is_some_and(|session| session.action.is_finalization()),
+            &reject,
+        )?;
         if !packet_signing::is_lane_operation(intent)
             && requirements.requires_host_state
             && !reference_set.contains(&self.host_state_reference)
@@ -1623,16 +1649,19 @@ impl TransactionSigningPolicy {
             || (intent.operation == "/ibc.core.client.v1.MsgUpdateClient"
                 && (!intent.staged_tendermint || staged_finalization)
                 && self.consensus_history_format == ConsensusHistoryFormat::ProofBackedV1);
+        let withdrawals = self.application_withdrawals(body);
         if !requires_withdrawal {
-            if body.withdrawals.is_some() {
+            if !withdrawals.is_empty() {
                 return Err(reject("withdrawals are not authorized".to_string()));
             }
             return Ok(());
         }
 
-        let withdrawals = body.withdrawals.as_ref().ok_or_else(|| {
-            reject("client transition requires its validator withdrawal".to_string())
-        })?;
+        if withdrawals.is_empty() {
+            return Err(reject(
+                "client transition requires its validator withdrawal".to_string(),
+            ));
+        }
         if withdrawals.len() != 1 {
             return Err(reject(
                 "client transition requires exactly one validator withdrawal".to_string(),
@@ -1650,11 +1679,8 @@ impl TransactionSigningPolicy {
             recovery_script.hash.as_slice(),
         ]
         .concat();
-        let (reward_account, amount) = withdrawals
-            .iter()
-            .next()
-            .expect("non-empty withdrawal map has one entry");
-        if reward_account.as_slice() != expected_reward_account || *amount != 0 {
+        let (reward_account, amount) = withdrawals[0];
+        if reward_account != expected_reward_account || amount != 0 {
             return Err(reject(
                 "client transition withdrawal does not execute the pinned client validator with zero value"
                     .to_string(),
@@ -2804,14 +2830,14 @@ impl TransactionSigningPolicy {
             let substitute_name =
                 self.state_token_name(StateOutputKind::Client, substitute_sequence);
             self.validate_client_withdrawal_redeemer(
-                redeemers,
+                &self.application_rewards(body, redeemers).map_err(reject)?,
                 &token_name,
                 ClientWithdrawal::Recovery(&substitute_name),
                 reject,
             )?;
         } else if intent.operation == "/ibc.core.client.v1.MsgUpgradeClient" {
             self.validate_client_withdrawal_redeemer(
-                redeemers,
+                &self.application_rewards(body, redeemers).map_err(reject)?,
                 &token_name,
                 ClientWithdrawal::Upgrade,
                 reject,
@@ -2820,7 +2846,7 @@ impl TransactionSigningPolicy {
             && self.consensus_history_format == ConsensusHistoryFormat::ProofBackedV1
         {
             self.validate_client_withdrawal_redeemer(
-                redeemers,
+                &self.application_rewards(body, redeemers).map_err(reject)?,
                 &token_name,
                 ClientWithdrawal::History {
                     staged: intent.staged_tendermint,
@@ -2833,7 +2859,7 @@ impl TransactionSigningPolicy {
 
     fn validate_client_withdrawal_redeemer<F>(
         &self,
-        redeemers: &pallas_primitives::conway::Redeemers,
+        rewards: &[&PlutusData],
         subject_name: &[u8],
         withdrawal: ClientWithdrawal<'_>,
         reject: &F,
@@ -2841,18 +2867,11 @@ impl TransactionSigningPolicy {
     where
         F: Fn(String) -> Error,
     {
-        let mut rewards = redeemers
-            .iter()
-            .filter(|(key, _)| key.tag == pallas_primitives::conway::RedeemerTag::Reward);
-        let (key, value) = rewards
-            .next()
-            .ok_or_else(|| reject("client transition has no withdrawal redeemer".to_string()))?;
-        if rewards.next().is_some() || key.index != 0 {
+        let [data] = rewards else {
             return Err(reject(
-                "client transition must have exactly one withdrawal redeemer at index zero"
-                    .to_string(),
+                "client transition must have exactly one withdrawal redeemer".to_string(),
             ));
-        }
+        };
         // RecoverClientWithdrawal is constructor 0 with both requested clients;
         // CheckClientHistory (legacy) is constructor 1; staged history is constructor 4;
         // UpgradeClientWithdrawal is constructor 5. All bind the requested subject.
@@ -2864,7 +2883,7 @@ impl TransactionSigningPolicy {
             ClientWithdrawal::History { staged: false } => (1, 1, None),
             ClientWithdrawal::Upgrade => (5, 1, None),
         };
-        let fields = constructor_fields(&value.data, alternative)
+        let fields = constructor_fields(data, alternative)
             .filter(|fields| fields.len() == arity)
             .ok_or_else(|| {
                 reject("client transition withdrawal redeemer is malformed".to_string())
@@ -6682,6 +6701,92 @@ mod tests {
     }
 
     #[test]
+    fn forwarding_binds_each_spend_without_replacing_the_client_verifier() {
+        use pallas_primitives::conway::{RedeemerTag, TransactionInput};
+        let mut manifest = governed_manifest();
+        manifest["migration"]["profile"] = forwarding::PROFILE.into();
+        let load = |value: &JsonValue| {
+            TransactionSigningPolicy::from_json(&value.to_string(), 0, limits())
+        };
+        assert!(load(&manifest).is_err());
+        // The support withdrawal sorts between the two forwarding accounts.
+        let hashes = [0x01u8, 0xfa, 0xfb, 0xfc, 0xfd];
+        manifest["migration"]["implementations"] = hashes
+            .iter()
+            .enumerate()
+            .map(|(index, hash)| {
+                serde_json::json!({
+                    "scriptHash": hex::encode([*hash;28]),
+                    "refUtxo": {"txHash":"dd".repeat(32), "outputIndex":index}
+                })
+            })
+            .collect();
+        let policy = load(&manifest).unwrap();
+        assert_eq!(policy.host_upgrade_redeemer, 13);
+        let mut tx = proof_backed_transaction(&policy, false);
+        assert!(validate_client_fixture(&policy, &tx, false).is_err());
+        let mut refs = tx
+            .transaction_body
+            .reference_inputs
+            .clone()
+            .unwrap()
+            .to_vec();
+        let mut withdrawals = tx.transaction_body.withdrawals.clone().unwrap().to_vec();
+        for (index, hash) in hashes[..2].iter().enumerate() {
+            refs.push(TransactionInput {
+                transaction_id: [0xdd; 32].into(),
+                index: index as u64,
+            });
+            withdrawals.push(([vec![0xf0], vec![*hash; 28]].concat().into(), 0));
+        }
+        tx.transaction_body.withdrawals = Some(withdrawals.clone().try_into().unwrap());
+        let witness = |id: [u8; 32]| {
+            data_constructor(
+                0,
+                vec![
+                    PlutusData::BoundedBytes(id.to_vec().into()),
+                    PlutusData::BigInt(BigInt::Int(0.into())),
+                ],
+            )
+        };
+        edit_redeemers(&mut tx, |values| {
+            let (key, value) = values
+                .iter_mut()
+                .find(|(key, _)| key.tag == RedeemerTag::Reward)
+                .unwrap();
+            key.index = 1;
+            let sample = (key.clone(), value.clone());
+            for (index, id) in [(0, RECOVERY_HOST_INPUT_ID), (2, RECOVERY_SUBJECT_INPUT_ID)] {
+                let (mut key, mut value) = sample.clone();
+                key.index = index;
+                value.data = witness(id);
+                values.push((key, value));
+            }
+        });
+        assert!(validate_client_fixture(&policy, &tx, false).is_err());
+        tx.transaction_body.reference_inputs = Some(refs.try_into().unwrap());
+        validate_client_fixture(&policy, &tx, false).unwrap();
+
+        for index in 0..3 {
+            let mut wrong = tx.clone();
+            edit_redeemers(&mut wrong, |values| {
+                let (_, value) = values
+                    .iter_mut()
+                    .find(|(key, _)| key.tag == RedeemerTag::Reward && key.index == index)
+                    .unwrap();
+                value.data = witness(RECOVERY_SIGNER_INPUT_ID);
+            });
+            assert!(validate_client_fixture(&policy, &wrong, false).is_err());
+        }
+        withdrawals[1].1 = 1;
+        tx.transaction_body.withdrawals = Some(withdrawals.try_into().unwrap());
+        assert!(validate_client_fixture(&policy, &tx, false).is_err());
+        manifest["migration"]["implementations"][1] =
+            manifest["migration"]["implementations"][0].clone();
+        assert!(load(&manifest).is_err());
+    }
+
+    #[test]
     fn proof_backed_client_transitions_reject_missing_or_unpinned_support_reference() {
         let policy = proof_backed_policy();
         let expected = required_script(&policy.scripts, "recoverclient")
@@ -8024,11 +8129,6 @@ mod tests {
 
     #[test]
     fn recovery_withdrawal_redeemer_binds_subject_and_substitute_tokens() {
-        use pallas_codec::utils::NonEmptyKeyValuePairs;
-        use pallas_primitives::conway::{
-            ExUnits, RedeemerTag, Redeemers, RedeemersKey, RedeemersValue,
-        };
-
         let policy = TransactionSigningPolicy::from_json(&manifest(), 0, limits()).unwrap();
         let subject_name = policy.state_token_name(StateOutputKind::Client, 7);
         let substitute_name = policy.state_token_name(StateOutputKind::Client, 12);
@@ -8037,24 +8137,11 @@ mod tests {
             &subject_name,
             &substitute_name,
         );
-        let pairs: NonEmptyKeyValuePairs<_, _> = vec![(
-            RedeemersKey {
-                tag: RedeemerTag::Reward,
-                index: 0,
-            },
-            RedeemersValue {
-                data,
-                ex_units: ExUnits { mem: 1, steps: 1 },
-            },
-        )]
-        .try_into()
-        .unwrap();
-        let redeemers = Redeemers::from(pairs);
         let reject = |reason| Error::Signer(reason);
 
         policy
             .validate_client_withdrawal_redeemer(
-                &redeemers,
+                &[&data],
                 &subject_name,
                 ClientWithdrawal::Recovery(&substitute_name),
                 &reject,
@@ -8062,7 +8149,7 @@ mod tests {
             .unwrap();
         assert!(policy
             .validate_client_withdrawal_redeemer(
-                &redeemers,
+                &[&data],
                 &substitute_name,
                 ClientWithdrawal::Recovery(&subject_name),
                 &reject,
