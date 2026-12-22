@@ -113,11 +113,13 @@ impl SubmissionMode {
             response.tx_hash,
             included
         );
-        // The next transfer receive can build on the included lane state.
-        // The acknowledgement proof still needs an accepted Cardano height.
+        // Receives and successful acknowledgements can build on included lane
+        // state. Proof queries still require an accepted Cardano height.
         let inclusion_suffices = match self {
             Self::Commit => intent.uses_packet_lanes(),
-            Self::CheckTx => intent.is_transfer_receive(),
+            Self::CheckTx => {
+                intent.is_transfer_receive() || intent.is_successful_transfer_acknowledgement()
+            }
         };
         if inclusion_suffices {
             return Ok(included);
@@ -334,6 +336,11 @@ fn ensure_tendermint_phase_actions(
     actions: &[ValidatedTendermintSessionAction],
 ) -> Result<(), Error> {
     match kind {
+        BuiltIbcTxKind::ReceiveNoop => {
+            return Err(Error::send_tx(
+                "A receive no-op cannot authorize a client update".into(),
+            ));
+        }
         BuiltIbcTxKind::Singleton => {
             if !actions.is_empty() {
                 return Err(Error::send_tx(
@@ -803,7 +810,7 @@ impl CardanoChainEndpoint {
         &self,
         messages: &mut [ibc_proto::google::protobuf::Any],
         mode: SubmissionMode,
-    ) -> Result<(usize, TxSubmitResponse, ICSHeight), Error> {
+    ) -> Result<Option<(usize, TxSubmitResponse, ICSHeight)>, Error> {
         if let Some((partner, intent)) = self.signing_policy.ready_acknowledgement_batch(
             messages,
             &self.signer_address,
@@ -842,7 +849,7 @@ impl CardanoChainEndpoint {
                             self.wait_for_gateway_accepted_height(h)
                         })
                         .await?;
-                    return Ok((2, response, height));
+                    return Ok(Some((2, response, height)));
                 }
             }
             // Build failure is pre-broadcast. Older Gateways and transactions
@@ -851,15 +858,18 @@ impl CardanoChainEndpoint {
         let message = messages
             .first()
             .ok_or_else(|| Error::send_tx("empty ready batch".into()))?;
-        let (response, intent) = self
+        let Some((response, intent)) = self
             .submit_ibc_message_until_final(&message.type_url, &message.value)
-            .await?;
+            .await?
+        else {
+            return Ok(None);
+        };
         let height = mode
             .confirmation_height(&response, &intent, |h| {
                 self.wait_for_gateway_accepted_height(h)
             })
             .await?;
-        Ok((1, response, height))
+        Ok(Some((1, response, height)))
     }
 
     /// Submit one logical IBC message. A staged Tendermint update may return
@@ -870,7 +880,7 @@ impl CardanoChainEndpoint {
         &self,
         message_type_url: &str,
         message_value: &[u8],
-    ) -> Result<(TxSubmitResponse, SigningIntent), Error> {
+    ) -> Result<Option<(TxSubmitResponse, SigningIntent)>, Error> {
         let expected_signer = self.get_signer()?.to_string();
         let mut direct_signing_intent = SigningIntent::ibc(
             message_type_url,
@@ -883,7 +893,7 @@ impl CardanoChainEndpoint {
             .await?;
 
         if direct_signing_intent.uses_packet_lanes() {
-            let included = submit_packet_with_maintenance(
+            let Some(included) = submit_packet_with_maintenance(
                 &direct_signing_intent,
                 || {
                     self.gateway_client
@@ -895,7 +905,10 @@ impl CardanoChainEndpoint {
                         .map(|(response, _)| response)
                 },
             )
-            .await?;
+            .await?
+            else {
+                return Ok(None);
+            };
             if message_type_url == "/ibc.applications.transfer.v1.MsgTransfer" {
                 let request: ibc_proto::ibc::applications::transfer::v1::MsgTransfer =
                     prost::Message::decode(message_value)
@@ -908,9 +921,9 @@ impl CardanoChainEndpoint {
                         &included.tx_hash,
                     )
                     .await?;
-                return Ok((completed, direct_signing_intent));
+                return Ok(Some((completed, direct_signing_intent)));
             }
-            return Ok((included, direct_signing_intent));
+            return Ok(Some((included, direct_signing_intent)));
         }
 
         let mut completed_steps = 0usize;
@@ -1133,7 +1146,7 @@ impl CardanoChainEndpoint {
                 &final_response,
             )?;
 
-            return Ok((final_response, direct_signing_intent));
+            return Ok(Some((final_response, direct_signing_intent)));
         }
     }
 
@@ -1883,12 +1896,16 @@ impl ChainEndpoint for CardanoChainEndpoint {
 
                 // Build, sign, and submit. Tendermint header updates repeat this
                 // operation while the Gateway returns an intermediate marker.
-                let (consumed, tx_response, event_height) = self
+                let Some((consumed, tx_response, event_height)) = self
                     .submit_ready_ibc_message(
                         &mut tracked_msgs.msgs[message_index..],
                         SubmissionMode::Commit,
                     )
-                    .await?;
+                    .await?
+                else {
+                    message_index += 1;
+                    continue;
+                };
                 message_index += consumed;
 
                 let tx_hash = tx_response.tx_hash.clone();
@@ -2003,12 +2020,16 @@ impl ChainEndpoint for CardanoChainEndpoint {
 
             let mut message_index = 0;
             while message_index < tracked_msgs.msgs.len() {
-                let (consumed, tx_response, _) = self
+                let Some((consumed, tx_response, _)) = self
                     .submit_ready_ibc_message(
                         &mut tracked_msgs.msgs[message_index..],
                         SubmissionMode::CheckTx,
                     )
-                    .await?;
+                    .await?
+                else {
+                    message_index += 1;
+                    continue;
+                };
                 message_index += consumed;
 
                 let hash = match Hash::from_str(&tx_response.tx_hash.to_ascii_uppercase()) {
@@ -4365,7 +4386,7 @@ async fn submit_packet_with_maintenance<B, BF, S, SF>(
     original: &SigningIntent,
     mut build: B,
     mut submit: S,
-) -> Result<TxSubmitResponse, Error>
+) -> Result<Option<TxSubmitResponse>, Error>
 where
     B: FnMut() -> BF,
     BF: std::future::Future<Output = Result<BuiltIbcTx, super::error::Error>>,
@@ -4396,6 +4417,16 @@ where
                 )))
             }
         };
+        if original.is_transfer_receive()
+            && built.kind == BuiltIbcTxKind::ReceiveNoop
+            && built.transactions.is_empty()
+            && !built.rebuild_after_submission
+        {
+            // The current lane already contains the receipt. Do not manufacture
+            // a transaction hash, inclusion height or event for this message.
+            tracing::info!("Skipping previously received Cardano transfer");
+            return Ok(None);
+        }
         if built.kind != BuiltIbcTxKind::Singleton
             || built.transactions.len() != 1
             || built.rebuild_after_submission
@@ -4427,7 +4458,7 @@ where
                 SigningIntent::packet_consolidation(original)
                     .map_err(|error| Error::send_tx(error.to_string()))?
             }
-            _ => return submit(unsigned, original.clone()).await,
+            _ => return submit(unsigned, original.clone()).await.map(Some),
         };
         submit(unsigned, intent).await?;
     }
@@ -4709,36 +4740,67 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn acknowledgements_keep_their_existing_confirmation_rules() {
+    fn acknowledgement(port: &str, sequence: u64) -> ibc_proto::google::protobuf::Any {
         use prost::Message;
+        let mut packet = transfer_packet("transfer", sequence, "cosmos1receiver");
+        packet.source_port = port.into();
         let ack = MsgAcknowledgement {
-            packet: Some(transfer_packet("transfer", 1, "cosmos1receiver")),
+            packet: Some(packet),
             acknowledgement: br#"{"result":"AQ=="}"#.to_vec(),
             signer: packet_signer(),
+            proof_height: Some(super::super::generated::ibc::core::client::v1::Height {
+                revision_number: 0,
+                revision_height: 10,
+            }),
             ..Default::default()
         };
-        let intent = SigningIntent::ibc(
-            "/ibc.core.channel.v1.MsgAcknowledgement",
-            &ack.encode_to_vec(),
-            &ack.signer,
+        ibc_proto::google::protobuf::Any {
+            type_url: "/ibc.core.channel.v1.MsgAcknowledgement".into(),
+            value: ack.encode_to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn single_and_paired_transfer_acknowledgements_require_inclusion_only() {
+        let first = acknowledgement("transfer", 1);
+        let single =
+            SigningIntent::ibc(&first.type_url, &first.value, &packet_signer(), 0).unwrap();
+        let pair = SigningIntent::acknowledgement_batch(
+            &[first, acknowledgement("transfer", 2)],
+            &packet_signer(),
             0,
         )
         .unwrap();
-        let response = submitted_at(Some(height(42)));
-        let check = SubmissionMode::CheckTx
-            .confirmation_height(&response, &intent, |_| async {
-                Err(Error::send_tx("acceptance failed".into()))
-            })
-            .await;
-        assert!(check.is_err());
-        let committed = SubmissionMode::Commit
-            .confirmation_height(&response, &intent, |_| async {
-                panic!("packet lane commits already return at inclusion")
+        for intent in [single, pair] {
+            for mode in [SubmissionMode::CheckTx, SubmissionMode::Commit] {
+                let confirmed = mode
+                    .confirmation_height(&submitted_at(Some(height(42))), &intent, |_| async {
+                        panic!("successful transfer acknowledgements should advance on inclusion")
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(confirmed, height(42));
+                assert!(mode
+                    .confirmation_height(&submitted_at(None), &intent, |_| async {
+                        panic!("cannot wait for an unknown inclusion height")
+                    })
+                    .await
+                    .is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_acknowledgements_still_wait_for_acceptance() {
+        let ack = acknowledgement("icqhost", 1);
+        let intent = SigningIntent::ibc(&ack.type_url, &ack.value, &packet_signer(), 0).unwrap();
+        let confirmed = SubmissionMode::CheckTx
+            .confirmation_height(&submitted_at(Some(height(42))), &intent, |_| async {
+                Ok(height(66))
             })
             .await
             .unwrap();
-        assert_eq!(committed, height(42));
+        assert_eq!(confirmed, height(66));
     }
 
     fn packet_build(description: &str) -> BuiltIbcTx {
@@ -4750,6 +4812,54 @@ mod tests {
             kind: BuiltIbcTxKind::Singleton,
             rebuild_after_submission: false,
         }
+    }
+
+    #[tokio::test]
+    async fn retrying_a_partial_batch_only_submits_outstanding_receives() {
+        let mut submitted = Vec::new();
+        for sequence in [1, 2, 3] {
+            let result = submit_packet_with_maintenance(
+                &receive_intent("transfer", sequence),
+                || async {
+                    if sequence == 2 {
+                        Ok(packet_build("MsgRecvPacket"))
+                    } else {
+                        Ok(BuiltIbcTx {
+                            transactions: vec![],
+                            kind: BuiltIbcTxKind::ReceiveNoop,
+                            rebuild_after_submission: false,
+                        })
+                    }
+                },
+                |_, _| {
+                    submitted.push(sequence);
+                    async { Ok(submitted_at(Some(height(42)))) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.is_some(), sequence == 2);
+        }
+        assert_eq!(submitted, [2]);
+    }
+
+    #[tokio::test]
+    async fn a_noop_cannot_skip_an_acknowledgement() {
+        let ack = acknowledgement("transfer", 1);
+        let intent = SigningIntent::ibc(&ack.type_url, &ack.value, &packet_signer(), 0).unwrap();
+        let result = submit_packet_with_maintenance(
+            &intent,
+            || async {
+                Ok(BuiltIbcTx {
+                    transactions: vec![],
+                    kind: BuiltIbcTxKind::ReceiveNoop,
+                    rebuild_after_submission: false,
+                })
+            },
+            |_, _| async { panic!("no transaction to sign") },
+        )
+        .await;
+        assert!(result.is_err());
     }
 
     fn busy_inputs() -> super::super::error::Error {
@@ -4830,7 +4940,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.tx_hash, "MsgRecvPacket");
+        assert_eq!(result.unwrap().tx_hash, "MsgRecvPacket");
         assert_eq!(built.get(), 2);
     }
 
