@@ -2667,6 +2667,34 @@ impl GatewayClient {
         Ok(vec![])
     }
 
+    pub async fn query_packet_delay(
+        &self,
+        request: crate::chain::requests::QueryPacketDelayRequest,
+    ) -> Result<std::time::Duration, Error> {
+        use super::generated::ibc::cardano::v1::{
+            query_client::QueryClient, QueryPacketDelayRequest,
+        };
+        let response = QueryClient::new(self.proof_channel.clone())
+            .packet_delay(QueryPacketDelayRequest {
+                connection_id: request.connection_id.to_string(),
+                client_id: request.client_id.to_string(),
+                revision_number: request.proof_height.revision_number(),
+                revision_height: request.proof_height.revision_height(),
+            })
+            .await?
+            .into_inner();
+        if response.current_time_ns == 0 || response.earliest_valid_time_ns == 0 {
+            return Err(Error::Query(
+                "Missing Cardano packet delay timestamp".into(),
+            ));
+        }
+        Ok(std::time::Duration::from_nanos(
+            response
+                .earliest_valid_time_ns
+                .saturating_sub(response.current_time_ns),
+        ))
+    }
+
     /// Query IBC events since a given height
     /// Returns events grouped by block height
     pub async fn query_events(

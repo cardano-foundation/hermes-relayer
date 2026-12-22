@@ -463,6 +463,15 @@ pub trait ChainEndpoint: Sized {
         request: QueryPacketEventDataRequest,
     ) -> Result<Vec<IbcEventWithHeight>, Error>;
 
+    fn query_packet_delay(
+        &self,
+        _request: QueryPacketDelayRequest,
+    ) -> Result<std::time::Duration, Error> {
+        Err(Error::query(
+            "Cardano packet delay query is unsupported".into(),
+        ))
+    }
+
     fn query_host_consensus_state(
         &self,
         request: QueryHostConsensusStateRequest,

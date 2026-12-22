@@ -41,6 +41,7 @@ use crate::chain::requests::QueryHeight;
 use crate::chain::requests::QueryHostConsensusStateRequest;
 use crate::chain::requests::QueryNextSequenceReceiveRequest;
 use crate::chain::requests::QueryPacketCommitmentRequest;
+use crate::chain::requests::QueryPacketDelayRequest;
 use crate::chain::requests::QueryTxRequest;
 use crate::chain::requests::QueryUnreceivedAcksRequest;
 use crate::chain::requests::QueryUnreceivedPacketsRequest;
@@ -1034,6 +1035,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         &self,
         initial_odata: OperationalData,
     ) -> Option<OperationalData> {
+        let previous_height = initial_odata.proofs_height;
         let op_info = initial_odata.info();
 
         warn!(
@@ -1058,7 +1060,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             if src_od.target == op_info.target() {
                 // Our target is the _source_ chain, retry these messages
                 info!(odata = %src_od.info(), "will retry");
-                return Some(src_od);
+                return self.retry_at_height(src_od, previous_height);
             } else {
                 // Our target is the _destination_ chain, the data in `src_od` contains
                 // potentially new timeout messages that have to be handled separately.
@@ -1077,7 +1079,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             if dst_od.target == op_info.target() {
                 // Our target is the _destination_ chain, retry these messages
                 info!(odata = %dst_od.info(), "will retry");
-                return Some(dst_od);
+                return self.retry_at_height(dst_od, previous_height);
             } else {
                 // Our target is the _source_ chain, but `dst_od` has new messages
                 // intended for the destination chain, this should never be the case
@@ -1095,6 +1097,18 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         }
 
         None
+    }
+
+    // A regenerated timeout can use a newer consensus height. Schedule its
+    // client update and delay before retrying it, including after a pending tx.
+    fn retry_at_height(&self, op: OperationalData, previous: Height) -> Option<OperationalData> {
+        if op.proofs_height != previous && op.conn_delay_needed() && self.refresh_cardano_route {
+            if let Err(e) = self.schedule_operational_data(op) {
+                error!(%e, "failed to schedule a rebuilt packet with a new proof height");
+            }
+            return None;
+        }
+        Some(op)
     }
 
     /// Commit the bounded probabilistic observation before packet proof use.
@@ -1328,12 +1342,12 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     }
 
     /// Handles updating the client on the destination chain
-    /// Returns the height at which the client update was processed
+    /// Cardano tracks processing metadata by consensus height, so it needs no event height.
     fn update_client_dst(
         &self,
         src_chain_height: Height,
         tracking_id: TrackingId,
-    ) -> Result<Height, LinkError> {
+    ) -> Result<Option<Height>, LinkError> {
         self.do_update_client_dst(src_chain_height, tracking_id, MAX_RETRIES)
     }
 
@@ -1348,7 +1362,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         src_chain_height: Height,
         tracking_id: TrackingId,
         retries_left: usize,
-    ) -> Result<Height, LinkError> {
+    ) -> Result<Option<Height>, LinkError> {
         info!( "sending update_client to client hosted on source chain for height {} (retries left: {})", src_chain_height, retries_left );
 
         self.prepare_probabilistic_checkpoint_updates(
@@ -1357,6 +1371,14 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             tracking_id,
         )?;
         let dst_update = self.build_update_client_on_dst(src_chain_height)?;
+        let cardano = matches!(
+            self.dst_chain().config().map_err(LinkError::relayer)?,
+            ChainConfig::Cardano(_)
+        );
+        // A retained consensus state may be older than the event lookback window.
+        if cardano && dst_update.is_empty() {
+            return Ok(None);
+        }
         let tm = TrackedMsgs::new(dst_update, tracking_id);
         let dst_tx_events = self
             .dst_chain()
@@ -1367,8 +1389,10 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
 
         let (error, update, misbehaviour) = Self::event_per_type(dst_tx_events);
         match (error, update, misbehaviour) {
-            // All updates were successful, no errors and no misbehaviour.
-            (None, Some(update_event_height), None) => Ok(update_event_height),
+            // A committed Cardano update may have no event. The Gateway must
+            // still find its exact consensus record before the proof can be sent.
+            (None, _, None) if cardano => Ok(None),
+            (None, Some(update_event_height), None) => Ok(Some(update_event_height)),
             (Some(chain_error), _, _) => {
                 // At least one chain-error so retry if possible.
                 if retries_left == 0 {
@@ -1387,7 +1411,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     self.dst_client_id().clone(),
                     src_chain_height,
                 ) {
-                    Ok(update_height) => Ok(update_height),
+                    Ok(update_height) => Ok(Some(update_height)),
                     Err(_) if retries_left > 0 => {
                         self.do_update_client_dst(src_chain_height, tracking_id, retries_left - 1)
                     }
@@ -1400,12 +1424,12 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     }
 
     /// Handles updating the client on the source chain
-    /// Returns the height at which the client update was processed
+    /// Cardano tracks processing metadata by consensus height, so it needs no event height.
     fn update_client_src(
         &self,
         dst_chain_height: Height,
         tracking_id: TrackingId,
-    ) -> Result<Height, LinkError> {
+    ) -> Result<Option<Height>, LinkError> {
         self.do_update_client_src(dst_chain_height, tracking_id, MAX_RETRIES)
     }
 
@@ -1420,7 +1444,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         dst_chain_height: Height,
         tracking_id: TrackingId,
         retries_left: usize,
-    ) -> Result<Height, LinkError> {
+    ) -> Result<Option<Height>, LinkError> {
         info!("sending update_client to client hosted on source chain for height {} (retries left: {})", dst_chain_height, retries_left);
 
         self.prepare_probabilistic_checkpoint_updates(
@@ -1429,6 +1453,14 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             tracking_id,
         )?;
         let src_update = self.build_update_client_on_src(dst_chain_height)?;
+        let cardano = matches!(
+            self.src_chain().config().map_err(LinkError::relayer)?,
+            ChainConfig::Cardano(_)
+        );
+        // A retained consensus state may be older than the event lookback window.
+        if cardano && src_update.is_empty() {
+            return Ok(None);
+        }
         let tm = TrackedMsgs::new(src_update, tracking_id);
         let src_tx_events = self
             .src_chain()
@@ -1439,8 +1471,10 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
 
         let (error, update, misbehaviour) = Self::event_per_type(src_tx_events);
         match (error, update, misbehaviour) {
-            // All updates were successful, no errors and no misbehaviour.
-            (None, Some(update_event_height), None) => Ok(update_event_height),
+            // A committed Cardano update may have no event. The Gateway must
+            // still find its exact consensus record before the proof can be sent.
+            (None, _, None) if cardano => Ok(None),
+            (None, Some(update_event_height), None) => Ok(Some(update_event_height)),
             (Some(chain_error), _, _) => {
                 // At least one chain-error so retry if possible.
                 if retries_left == 0 {
@@ -1459,7 +1493,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     self.src_client_id().clone(),
                     dst_chain_height,
                 ) {
-                    Ok(update_height) => Ok(update_height),
+                    Ok(update_height) => Ok(Some(update_height)),
                     Err(_) if retries_left > 0 => {
                         self.do_update_client_src(dst_chain_height, tracking_id, retries_left - 1)
                     }
@@ -1876,7 +1910,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     /// Note that pieces of operational data that have not elapsed yet are
     /// also placed in the 'unprocessed' bucket.
     fn execute_schedule_for_target_chain<I: Iterator<Item = OperationalData>>(
-        &mut self,
+        &self,
         operations: I,
         target_chain: OperationalDataTarget,
     ) -> Result<VecDeque<OperationalData>, (VecDeque<OperationalData>, LinkError)> {
@@ -1887,20 +1921,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             && matches!(self.dst_chain().config(), Ok(ChainConfig::Cardano(_)));
 
         while let Some(od) = operations.next() {
-            let elapsed_result = match target_chain {
-                OperationalDataTarget::Source => od.has_conn_delay_elapsed(
-                    &|| self.src_time_latest(),
-                    &|| self.src_max_block_time(),
-                    &|| self.src_latest_height(),
-                ),
-                OperationalDataTarget::Destination => od.has_conn_delay_elapsed(
-                    &|| self.dst_time_latest(),
-                    &|| self.dst_max_block_time(),
-                    &|| self.dst_latest_height(),
-                ),
-            };
-
-            match elapsed_result {
+            match self.delay_elapsed(&od) {
                 Ok(elapsed) => {
                     if elapsed {
                         if collect_ready {
@@ -1994,40 +2015,34 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     /// Submission failures keep their existing reconciliation behavior. Later
     /// unprocessed items are always queued again.
     pub fn execute_schedule(&mut self) -> Result<(), LinkError> {
-        let source_error = if self.independent_source_submission {
-            self.poll_source_submission().err()
+        if self.independent_source_submission {
+            // A failed refund must not prevent already scheduled receives from running.
+            if let Err(error) = self.poll_source_submission() {
+                warn!(%error, "Cardano refund submission failed independently of destination work");
+            }
         } else {
-            let src_od_iter = self.src_operational_data.take().into_iter();
-            match self.execute_schedule_for_target_chain(src_od_iter, OperationalDataTarget::Source)
-            {
-                Ok(unprocessed) => {
-                    self.src_operational_data = unprocessed.into();
-                    None
-                }
-                Err((unprocessed, error)) => {
-                    self.src_operational_data = unprocessed.into();
-                    return Err(error);
-                }
-            }
-        };
-        // A failed refund must not prevent already scheduled receives from running.
-        if let Some(error) = source_error {
-            warn!(%error, "Cardano refund submission failed independently of destination work");
+            self.execute_queue(&self.src_operational_data, OperationalDataTarget::Source)?;
         }
+        self.execute_queue(
+            &self.dst_operational_data,
+            OperationalDataTarget::Destination,
+        )
+    }
 
-        let dst_od_iter = self.dst_operational_data.take().into_iter();
-
-        match self
-            .execute_schedule_for_target_chain(dst_od_iter, OperationalDataTarget::Destination)
-        {
-            Ok(unprocessed_dst_data) => self.dst_operational_data = unprocessed_dst_data.into(),
-            Err((unprocessed_dst_data, e)) => {
-                self.dst_operational_data = unprocessed_dst_data.into();
-                return Err(e);
-            }
-        }
-
-        Ok(())
+    fn execute_queue(
+        &self,
+        queue: &Queue<OperationalData>,
+        target: OperationalDataTarget,
+    ) -> Result<(), LinkError> {
+        let (mut pending, result) =
+            match self.execute_schedule_for_target_chain(queue.take().into_iter(), target) {
+                Ok(pending) => (pending, Ok(())),
+                Err((pending, error)) => (pending, Err(error)),
+            };
+        // A retry may have queued a new proof while this batch was being sent.
+        pending.extend(queue.take());
+        queue.replace(pending);
+        result
     }
 
     fn poll_source_submission(&mut self) -> Result<(), LinkError> {
@@ -2045,6 +2060,11 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     )));
                 }
             }
+        }
+        // A replacement connection can introduce a delay. Keep rebuilt proofs
+        // on the main queue so their new delay is checked on subsequent ticks.
+        if !self.channel.connection_delay.is_zero() {
+            return self.execute_queue(&self.src_operational_data, OperationalDataTarget::Source);
         }
         let Some(mut operation) = self.src_operational_data.pop_front() else {
             return Ok(());
@@ -2309,34 +2329,89 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         &self,
         mut od: OperationalData,
     ) -> Result<OperationalData, LinkError> {
-        // Update clients ahead of scheduling the operational data, if the delays are non-zero.
-        // If the connection-delay must be taken into account, set the `scheduled_time` to an
-        // instant in the past, i.e. when this client update was first processed (`processed_time`)
-        let scheduled_time = if od.conn_delay_needed() {
-            debug!("connection delay must be taken into account: updating client");
-            match od.target {
-                OperationalDataTarget::Source => {
-                    let update_height =
-                        self.update_client_src(od.client_update_height(self)?, od.tracking_id)?;
-                    od.set_update_height(update_height);
-                    self.src_time_at_height(update_height)?
-                }
-                OperationalDataTarget::Destination => {
-                    let update_height = self.prepare_with_cardano_proof_retry(&mut od, |od| {
-                        self.update_client_dst(od.client_update_height(self)?, od.tracking_id)
-                    })?;
-                    od.set_update_height(update_height);
-                    self.dst_time_at_height(update_height)?
+        if !od.conn_delay_needed() {
+            return Ok(od);
+        }
+        // Cardano returns no host block height. Its Gateway evaluates the delay
+        // against the exact consensus record when the queue is polled.
+        match od.target {
+            OperationalDataTarget::Source => {
+                if let Some(height) =
+                    self.update_client_src(od.client_update_height(self)?, od.tracking_id)?
+                {
+                    od.set_update_height(height);
+                    od.set_scheduled_time(self.src_time_at_height(height)?);
                 }
             }
-        } else {
-            debug!("connection delay need not be taken into account: client update message will be prepended later");
-            Instant::now()
-        };
-
-        od.set_scheduled_time(scheduled_time);
-
+            OperationalDataTarget::Destination => {
+                if let Some(height) = self.prepare_with_cardano_proof_retry(&mut od, |od| {
+                    self.update_client_dst(od.client_update_height(self)?, od.tracking_id)
+                })? {
+                    od.set_update_height(height);
+                    od.set_scheduled_time(self.dst_time_at_height(height)?);
+                }
+            }
+        }
         Ok(od)
+    }
+
+    /// Only Cardano-bound proofs use validity bounds for both delay checks.
+    /// Re-query after retries or a proof/connection change. Local wall time
+    /// cannot establish that the ledger tip has reached the required slot.
+    pub(super) fn cardano_delay_remaining(
+        &self,
+        od: &OperationalData,
+    ) -> Result<Option<Duration>, LinkError> {
+        if !od.conn_delay_needed() {
+            return Ok(None);
+        }
+        let target = match od.target {
+            OperationalDataTarget::Source => self.src_chain().config(),
+            OperationalDataTarget::Destination => self.dst_chain().config(),
+        }
+        .map_err(LinkError::relayer)?;
+        if !matches!(target, ChainConfig::Cardano(_)) {
+            return Ok(None);
+        }
+        let proof_height = od.client_update_height(self)?;
+        match od.target {
+            OperationalDataTarget::Source => {
+                self.src_chain()
+                    .query_packet_delay(QueryPacketDelayRequest {
+                        client_id: self.src_client_id().clone(),
+                        connection_id: self.src_connection_id().clone(),
+                        proof_height,
+                    })
+            }
+            OperationalDataTarget::Destination => {
+                self.dst_chain()
+                    .query_packet_delay(QueryPacketDelayRequest {
+                        client_id: self.dst_client_id().clone(),
+                        connection_id: self.dst_connection_id().clone(),
+                        proof_height,
+                    })
+            }
+        }
+        .map(Some)
+        .map_err(LinkError::relayer)
+    }
+
+    fn delay_elapsed(&self, od: &OperationalData) -> Result<bool, LinkError> {
+        if let Some(remaining) = self.cardano_delay_remaining(od)? {
+            return Ok(remaining.is_zero());
+        }
+        match od.target {
+            OperationalDataTarget::Source => od.has_conn_delay_elapsed(
+                &|| self.src_time_latest(),
+                &|| self.src_max_block_time(),
+                &|| self.src_latest_height(),
+            ),
+            OperationalDataTarget::Destination => od.has_conn_delay_elapsed(
+                &|| self.dst_time_latest(),
+                &|| self.dst_max_block_time(),
+                &|| self.dst_latest_height(),
+            ),
+        }
     }
 
     /// Pulls out the operational elements with elapsed delay period and that can
@@ -2364,22 +2439,14 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             Ok((true_res, false_res))
         }
 
+        // Keep both original queues intact if either delay query fails.
         let (elapsed_src_ods, unelapsed_src_ods) =
-            partition(self.src_operational_data.take(), |op| {
-                op.has_conn_delay_elapsed(
-                    &|| self.src_time_latest(),
-                    &|| self.src_max_block_time(),
-                    &|| self.src_latest_height(),
-                )
+            partition(self.src_operational_data.clone_vec(), |op| {
+                self.delay_elapsed(op)
             })?;
-
         let (elapsed_dst_ods, unelapsed_dst_ods) =
-            partition(self.dst_operational_data.take(), |op| {
-                op.has_conn_delay_elapsed(
-                    &|| self.dst_time_latest(),
-                    &|| self.dst_max_block_time(),
-                    &|| self.dst_latest_height(),
-                )
+            partition(self.dst_operational_data.clone_vec(), |op| {
+                self.delay_elapsed(op)
             })?;
 
         self.src_operational_data.replace(unelapsed_src_ods);

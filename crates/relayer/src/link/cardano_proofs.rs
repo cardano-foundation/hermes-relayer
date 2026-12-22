@@ -178,21 +178,9 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         if !cardano_source
             && operation.conn_delay_needed()
             && operation.proofs_height != query_height
+            && !self.delay_elapsed(&rebuilt)?
         {
-            let processed = Self::update_height(
-                self.dst_chain(),
-                self.dst_client_id().clone(),
-                rebuilt.client_update_height(self)?,
-            )?;
-            rebuilt.set_update_height(processed);
-            rebuilt.set_scheduled_time(self.dst_time_at_height(processed)?);
-            if !rebuilt.has_conn_delay_elapsed(
-                &|| self.dst_time_latest(),
-                &|| self.dst_max_block_time(),
-                &|| self.dst_latest_height(),
-            )? {
-                return Ok(None);
-            }
+            return Ok(None);
         }
 
         rebuilt.batch.clear();

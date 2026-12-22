@@ -390,6 +390,11 @@ pub enum ChainRequest {
         reply_to: ReplyTo<Vec<IbcEventWithHeight>>,
     },
 
+    QueryPacketDelay {
+        request: QueryPacketDelayRequest,
+        reply_to: ReplyTo<std::time::Duration>,
+    },
+
     QueryHostConsensusState {
         request: QueryHostConsensusStateRequest,
         reply_to: ReplyTo<AnyConsensusState>,
@@ -784,6 +789,11 @@ pub trait ChainHandle: Clone + Display + Send + Sync + Debug + 'static {
         &self,
         request: QueryPacketEventDataRequest,
     ) -> Result<Vec<IbcEventWithHeight>, Error>;
+
+    fn query_packet_delay(
+        &self,
+        request: QueryPacketDelayRequest,
+    ) -> Result<std::time::Duration, Error>;
 
     fn query_host_consensus_state(
         &self,

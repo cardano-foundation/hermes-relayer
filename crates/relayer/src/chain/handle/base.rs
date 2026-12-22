@@ -570,6 +570,13 @@ impl ChainHandle for BaseChainHandle {
         self.send(|reply_to| ChainRequest::QueryPacketEventData { request, reply_to })
     }
 
+    fn query_packet_delay(
+        &self,
+        request: QueryPacketDelayRequest,
+    ) -> Result<std::time::Duration, Error> {
+        self.send(|reply_to| ChainRequest::QueryPacketDelay { request, reply_to })
+    }
+
     fn query_host_consensus_state(
         &self,
         request: QueryHostConsensusStateRequest,
