@@ -131,14 +131,11 @@ impl TransactionSigningPolicy {
             })
             .into_iter()
             .collect::<Result<HashSet<_>, _>>()?;
-        let actual = body
-            .withdrawals
-            .as_ref()
-            .ok_or("missing cached withdrawals")?;
+        let actual = self.application_withdrawals(body);
         if actual.len() != 2
             || !actual
                 .iter()
-                .all(|(account, value)| *value == 0 && expected.contains(account.as_slice()))
+                .all(|(account, value)| *value == 0 && expected.contains(*account))
         {
             return Err("cached update requires exactly its pinned dispatcher and verifier with zero withdrawals".into());
         }
@@ -373,17 +370,12 @@ impl TransactionSigningPolicy {
         {
             return Err("cached update does not verify the original requested header".into());
         }
-        let mut rewards = 0;
-        for (key, value) in redeemers
-            .iter()
-            .filter(|(key, _)| key.tag == pallas_primitives::conway::RedeemerTag::Reward)
+        let rewards = self.application_rewards(body, redeemers)?;
+        if rewards.len() != 2
+            || !rewards
+                .iter()
+                .all(|data| auth_token_matches(data, &self.client_state.policy, &name))
         {
-            if key.index > 1 || !auth_token_matches(&value.data, &self.client_state.policy, &name) {
-                return Err("cached withdrawal redeemer authorizes another client".into());
-            }
-            rewards += 1;
-        }
-        if rewards != 2 {
             return Err("cached update requires both subject-bound withdrawal redeemers".into());
         }
         let (cache_ref, _) = resolved
