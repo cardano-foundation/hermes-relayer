@@ -18,7 +18,7 @@ use ibc_relayer_types::{
 
 use crate::{
     chain::{endpoint::HealthCheck, handle::ChainHandle, tracking::TrackingId},
-    config::Config,
+    config::{ChainConfig, Config},
     event::{
         source::{self, Error as EventError, ErrorDetail as EventErrorDetail, EventBatch},
         IbcEventWithHeight,
@@ -614,6 +614,25 @@ fn collect_event<F>(
     }
 }
 
+// A Cardano send can arrive before the live HostState is accepted for proofs.
+// Rediscovering the counterparty then can lose the event before it reaches the
+// worker. The worker rechecks both channel ends at accepted heights before relay.
+fn active_packet_route<'a>(
+    objects: impl Iterator<Item = &'a Object>,
+    chain: &ChainId,
+    port: &PortId,
+    channel: &ChannelId,
+) -> Option<Object> {
+    let mut routes = objects.filter(|object| {
+        matches!(object, Object::Packet(path)
+            if &path.src_chain_id == chain
+                && &path.src_port_id == port
+                && &path.src_channel_id == channel)
+    });
+    let route = routes.next()?;
+    routes.next().is_none().then(|| route.clone())
+}
+
 pub fn collect_events(
     config: &Config,
     workers: &WorkerMap,
@@ -748,7 +767,28 @@ pub fn collect_events(
                     &mut collected,
                     event_with_height.clone(),
                     mode.packets.enabled,
-                    || Object::for_send_packet(packet, src_chain).ok(),
+                    || {
+                        if matches!(
+                            config.find_chain(&batch.chain_id),
+                            Some(ChainConfig::Cardano(_))
+                        ) {
+                            let active = workers.handles().filter(|worker| !worker.is_stopped());
+                            if let Some(route) = active_packet_route(
+                                active.map(|worker| worker.object()),
+                                &batch.chain_id,
+                                &packet.packet.source_port,
+                                &packet.packet.source_channel,
+                            ) {
+                                return Some(route);
+                            }
+                        }
+                        Object::for_send_packet(packet, src_chain)
+                            .inspect_err(|error| {
+                                warn!(%error, height = %batch.height, sequence = %packet.packet.sequence,
+                                    "failed to discover packet route for send event");
+                            })
+                            .ok()
+                    },
                 );
             }
             IbcEvent::TimeoutPacket(ref packet) => {
@@ -1196,6 +1236,51 @@ impl CollectedEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_unique_packet_worker_can_take_a_cardano_send() {
+        let path = crate::object::Packet {
+            src_chain_id: ChainId::from_string("cardano-devnet"),
+            src_port_id: PortId::transfer(),
+            src_channel_id: ChannelId::new(0),
+            dst_chain_id: ChainId::from_string("cosmos-1"),
+        };
+        let worker = Object::Packet(path.clone());
+        let other_channel = Object::Packet(crate::object::Packet {
+            src_channel_id: ChannelId::new(1),
+            ..path.clone()
+        });
+        let other_port = Object::Packet(crate::object::Packet {
+            src_port_id: "other".parse().unwrap(),
+            ..path.clone()
+        });
+        let other_chain = Object::Packet(crate::object::Packet {
+            src_chain_id: ChainId::from_string("cardano-preview"),
+            ..path.clone()
+        });
+        let ambiguous = Object::Packet(crate::object::Packet {
+            dst_chain_id: ChainId::from_string("cosmos-2"),
+            ..path.clone()
+        });
+        let route = |objects: &[Object]| {
+            active_packet_route(
+                objects.iter(),
+                &path.src_chain_id,
+                &path.src_port_id,
+                &path.src_channel_id,
+            )
+        };
+        assert_eq!(route(&[]), None);
+        assert_eq!(
+            route(&[other_channel.clone(), other_port, other_chain]),
+            None
+        );
+        assert_eq!(
+            route(&[worker.clone(), other_channel]),
+            Some(worker.clone())
+        );
+        assert_eq!(route(&[worker, ambiguous]), None);
+    }
 
     #[test]
     fn discovery_retry_backoff_is_exponential_and_capped() {
