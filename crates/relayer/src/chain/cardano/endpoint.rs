@@ -113,11 +113,13 @@ impl SubmissionMode {
             response.tx_hash,
             included
         );
-        // The next transfer receive can build on the included lane state.
-        // The acknowledgement proof still needs an accepted Cardano height.
+        // Receives and successful acknowledgements can build on included lane
+        // state. Proof queries still require an accepted Cardano height.
         let inclusion_suffices = match self {
             Self::Commit => intent.uses_packet_lanes(),
-            Self::CheckTx => intent.is_transfer_receive(),
+            Self::CheckTx => {
+                intent.is_transfer_receive() || intent.is_successful_transfer_acknowledgement()
+            }
         };
         if inclusion_suffices {
             return Ok(included);
@@ -4709,36 +4711,67 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn acknowledgements_keep_their_existing_confirmation_rules() {
+    fn acknowledgement(port: &str, sequence: u64) -> ibc_proto::google::protobuf::Any {
         use prost::Message;
+        let mut packet = transfer_packet("transfer", sequence, "cosmos1receiver");
+        packet.source_port = port.into();
         let ack = MsgAcknowledgement {
-            packet: Some(transfer_packet("transfer", 1, "cosmos1receiver")),
+            packet: Some(packet),
             acknowledgement: br#"{"result":"AQ=="}"#.to_vec(),
             signer: packet_signer(),
+            proof_height: Some(super::super::generated::ibc::core::client::v1::Height {
+                revision_number: 0,
+                revision_height: 10,
+            }),
             ..Default::default()
         };
-        let intent = SigningIntent::ibc(
-            "/ibc.core.channel.v1.MsgAcknowledgement",
-            &ack.encode_to_vec(),
-            &ack.signer,
+        ibc_proto::google::protobuf::Any {
+            type_url: "/ibc.core.channel.v1.MsgAcknowledgement".into(),
+            value: ack.encode_to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn single_and_paired_transfer_acknowledgements_require_inclusion_only() {
+        let first = acknowledgement("transfer", 1);
+        let single =
+            SigningIntent::ibc(&first.type_url, &first.value, &packet_signer(), 0).unwrap();
+        let pair = SigningIntent::acknowledgement_batch(
+            &[first, acknowledgement("transfer", 2)],
+            &packet_signer(),
             0,
         )
         .unwrap();
-        let response = submitted_at(Some(height(42)));
-        let check = SubmissionMode::CheckTx
-            .confirmation_height(&response, &intent, |_| async {
-                Err(Error::send_tx("acceptance failed".into()))
-            })
-            .await;
-        assert!(check.is_err());
-        let committed = SubmissionMode::Commit
-            .confirmation_height(&response, &intent, |_| async {
-                panic!("packet lane commits already return at inclusion")
+        for intent in [single, pair] {
+            for mode in [SubmissionMode::CheckTx, SubmissionMode::Commit] {
+                let confirmed = mode
+                    .confirmation_height(&submitted_at(Some(height(42))), &intent, |_| async {
+                        panic!("successful transfer acknowledgements should advance on inclusion")
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(confirmed, height(42));
+                assert!(mode
+                    .confirmation_height(&submitted_at(None), &intent, |_| async {
+                        panic!("cannot wait for an unknown inclusion height")
+                    })
+                    .await
+                    .is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn other_acknowledgements_still_wait_for_acceptance() {
+        let ack = acknowledgement("icqhost", 1);
+        let intent = SigningIntent::ibc(&ack.type_url, &ack.value, &packet_signer(), 0).unwrap();
+        let confirmed = SubmissionMode::CheckTx
+            .confirmation_height(&submitted_at(Some(height(42))), &intent, |_| async {
+                Ok(height(66))
             })
             .await
             .unwrap();
-        assert_eq!(committed, height(42));
+        assert_eq!(confirmed, height(66));
     }
 
     fn packet_build(description: &str) -> BuiltIbcTx {
