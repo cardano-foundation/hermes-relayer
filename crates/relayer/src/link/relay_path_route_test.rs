@@ -31,6 +31,8 @@ struct Replies {
     submitted: Vec<Any>,
     submission_error: bool,
     already_received: Option<Sequence>,
+    receipt_queries: Vec<Vec<Sequence>>,
+    receipt_outage: bool,
 }
 
 fn height(n: u64) -> Height {
@@ -134,6 +136,15 @@ fn runtime(
                         .unwrap();
                 }
                 ChainRequest::QueryUnreceivedPackets { request, reply_to } => {
+                    state
+                        .receipt_queries
+                        .push(request.packet_commitment_sequences.clone());
+                    if state.receipt_outage {
+                        reply_to
+                            .send(Err(RelayerError::query("receipt lookup failed".into())))
+                            .unwrap();
+                        continue;
+                    }
                     let pending = request
                         .packet_commitment_sequences
                         .into_iter()
@@ -1207,5 +1218,37 @@ fn unavailable_replacement_keeps_the_original_receive_retryable() {
     assert_eq!(op.proofs_height, height(33));
     assert_eq!(op.batch.len(), 1);
     assert!(fixture.replies.lock().unwrap().submitted.is_empty());
+    fixture.finish();
+}
+
+#[test]
+fn cardano_receipts_are_batched_per_refresh_and_failures_preserve_the_queue() {
+    let fixture = Fixture::new(true);
+    for sequence in 1..=10 {
+        fixture
+            .path
+            .dst_operational_data
+            .push_back(preparation_test_packet(sequence));
+    }
+    fixture.replies.lock().unwrap().receipt_outage = true;
+    assert!(fixture.path.refresh_schedule().is_err());
+    assert_eq!(fixture.path.dst_operational_data.clone_vec().len(), 10);
+    {
+        let mut state = fixture.replies.lock().unwrap();
+        state.receipt_outage = false;
+        state.already_received = Some(1.into());
+    }
+    fixture.path.refresh_schedule().unwrap();
+    assert_eq!(fixture.path.dst_operational_data.clone_vec().len(), 9);
+    fixture.replies.lock().unwrap().already_received = Some(2.into());
+    fixture.path.refresh_schedule().unwrap();
+    assert_eq!(fixture.path.dst_operational_data.clone_vec().len(), 8);
+    {
+        let state = fixture.replies.lock().unwrap();
+        assert_eq!(state.receipt_queries.len(), 3);
+        assert_eq!(state.receipt_queries[1].len(), 10);
+        assert_eq!(state.receipt_queries[2].len(), 9);
+        assert!(!state.receipt_queries[2].contains(&1.into()));
+    }
     fixture.finish();
 }

@@ -344,45 +344,61 @@ pub fn spawn_clear_cmd_worker<ChainA: ChainHandle, ChainB: ChainHandle>(
 
     let mut idle_worker_timer = 0;
 
-    let mut route_retry = None;
+    let combine_scans = {
+        let guard = link.lock().unwrap();
+        let path = &guard.a_to_b;
+        path.channel().ordering == Ordering::Unordered
+            && matches!(path.dst_chain().config(), Ok(ChainConfig::Cardano(_)))
+            && matches!(path.src_chain().config(), Ok(ChainConfig::CosmosSdk(_)))
+    };
+    let mut pending = VecDeque::new();
     spawn_background_task(span, Some(Duration::from_millis(200)), move || {
-        if let Some(cmd) = route_retry.take().or_else(|| cmd_rx.try_recv().ok()) {
-            {
+        if pending.is_empty() {
+            pending.extend(cmd_rx.try_recv());
+        }
+        if !pending.is_empty() {
+            let scan = {
                 let mut link = link.lock().unwrap();
-                if packet_clearing_height(
-                    &cmd,
+                if combine_scans {
+                    // Snapshot the backlog after acquiring the link. New work
+                    // arriving during the scan stays queued for the next tick.
+                    pending.extend(cmd_rx.try_iter().take(cmd_rx.len()));
+                }
+                let scan = clearing_request(
+                    &pending,
                     should_clear_on_start,
                     clear_interval,
                     link.a_to_b.channel().ordering,
-                )
-                .is_some()
-                {
-                    if let Err(error) = link.a_to_b.refresh_channel_route() {
-                        route_retry = Some(cmd);
-                        return Err(TaskError::Ignore(RunError::link(error).into()));
-                    }
+                );
+                if scan.is_some() {
+                    // Keep all commands if route discovery fails.
+                    link.a_to_b
+                        .refresh_channel_route()
+                        .map_err(|error| TaskError::Ignore(RunError::link(error).into()))?;
+                }
+                scan
+            };
+            let is_new_batch = pending.iter().any(WorkerCmd::is_ibc_events);
+            let last_block = pending.iter().rposition(WorkerCmd::is_new_block);
+            for (index, cmd) in pending.drain(..).enumerate() {
+                // Unordered packet workers only use block commands for idle
+                // tracking. Always forward every event batch in order.
+                if cmd.is_new_block() && Some(index) != last_block {
+                    continue;
+                }
+                if let Err(e) = clear_cmd_tx.send(cmd) {
+                    error!("Failed to forward cmd from clear worker to packet worker. Cause: {e}");
                 }
             }
-            match clear_cmd_tx.send(cmd.clone()) {
-                Ok(_) => trace!("Successfully sent cmd to packet worker"),
-                Err(e) => {
-                    error!("Failed to forward cmd from clear worker to packet worker. Cause: {e}")
-                }
+            if let Some(height) = scan {
+                info!("packets clearing triggered, looking for packets to clear");
+                should_clear_on_start = false;
+                link.lock()
+                    .unwrap()
+                    .a_to_b
+                    .schedule_packet_clearing(height, clear_limit)
+                    .map_err(handle_link_error_in_task)?;
             }
-            let is_new_batch = cmd.is_ibc_events();
-
-            // Try to clear pending packets. At different levels down in `handle_clear_cmd` there
-            // are retries mechanisms for MAX_RETRIES (current value hardcoded at 5).
-            // If clearing fails after all these retries with ignorable error the task continues
-            // (see `handle_link_error_in_task`) and clearing is retried with the next
-            // (`NewBlock`) `cmd` that matches the clearing interval.
-            handle_clear_cmd(
-                &mut link.lock().unwrap(),
-                &mut should_clear_on_start,
-                clear_interval,
-                clear_limit,
-                cmd,
-            )?;
 
             if is_new_batch {
                 idle_worker_timer = 0;
@@ -471,33 +487,32 @@ fn packet_clearing_height(
     }
 }
 
-fn handle_clear_cmd<ChainA: ChainHandle, ChainB: ChainHandle>(
-    link: &mut Link<ChainA, ChainB>,
-    should_clear_on_start: &mut bool,
-    clear_interval: u64,
-    clear_limit: usize,
-    cmd: WorkerCmd,
-) -> Result<(), TaskError<RunError>> {
-    if let Some(maybe_height) = packet_clearing_height(
-        &cmd,
-        *should_clear_on_start,
-        clear_interval,
-        link.a_to_b.channel().ordering,
-    ) {
-        info!("packets clearing triggered, looking for packets to clear");
-
-        // Reset the `clear_on_start` flag and attempt packet clearing once now.
-        // More clearing will be done at clear interval.
-        if *should_clear_on_start {
-            *should_clear_on_start = false;
+/// Combine interval triggers into one scan up to the newest queued block.
+/// A manual request always asks for the latest available state.
+fn clearing_request(
+    commands: &VecDeque<WorkerCmd>,
+    clear_on_start: bool,
+    interval: u64,
+    ordering: Ordering,
+) -> Option<Option<Height>> {
+    let mut requested = None;
+    let mut latest = None;
+    for cmd in commands {
+        if let WorkerCmd::NewBlock { height, .. } = cmd {
+            latest = Some(*height);
         }
-
-        link.a_to_b
-            .schedule_packet_clearing(maybe_height, clear_limit)
-            .map_err(handle_link_error_in_task)?;
+        match packet_clearing_height(
+            cmd,
+            clear_on_start && requested.is_none(),
+            interval,
+            ordering,
+        ) {
+            Some(None) => return Some(None),
+            Some(Some(height)) => requested = Some(height),
+            None => {}
+        }
     }
-
-    Ok(())
+    requested.map(|height| Some(latest.unwrap_or(height).max(height)))
 }
 
 /// Receives incentivized worker commands and handles them accordingly.
@@ -846,6 +861,30 @@ mod ready_command_tests {
                 events: vec![],
             },
         }
+    }
+
+    fn block(n: u64) -> WorkerCmd {
+        let height = Height::new(0, n).unwrap();
+        WorkerCmd::NewBlock {
+            height,
+            new_block: ibc_relayer_types::core::ics02_client::events::NewBlock::new(height),
+        }
+    }
+
+    #[test]
+    fn overdue_intervals_cover_the_latest_block_and_manual_clears_win() {
+        let mut commands = VecDeque::from([block(1500), batch(1537), block(1600), block(1690)]);
+        let scan = |commands: &VecDeque<WorkerCmd>| {
+            clearing_request(commands, false, 100, Ordering::Unordered)
+        };
+        assert_eq!(scan(&commands), Some(Some(Height::new(0, 1690).unwrap())));
+        assert_eq!(
+            clearing_request(&commands, false, 0, Ordering::Unordered),
+            None
+        );
+        commands.push_front(WorkerCmd::ClearPendingPackets);
+        assert_eq!(scan(&commands), Some(None));
+        assert_eq!(scan(&VecDeque::from([block(1499), batch(1537)])), None);
     }
 
     #[test]
