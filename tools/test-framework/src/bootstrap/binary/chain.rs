@@ -14,7 +14,7 @@ use ibc_relayer::keyring::errors::ErrorDetail as KeyringErrorDetail;
 use ibc_relayer::registry::SharedRegistry;
 use ibc_relayer_types::core::ics24_host::identifier::ClientId;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 use tracing::{debug, info};
 
@@ -67,17 +67,11 @@ pub fn bootstrap_chains_with_full_nodes(
 
     let registry = new_registry(config.clone());
 
-    // Wait before spawning the chain handle
-    std::thread::sleep(Duration::from_secs(10));
-
     // Pass in unique closure expressions `||{}` as the first argument so that
     // the returned chains are considered different types by Rust.
     // See [`spawn_chain_handle`] for more details.
     let handle_a = spawn_chain_handle(|| {}, &registry, &node_a)?;
     let handle_b = spawn_chain_handle(|| {}, &registry, &node_b)?;
-
-    // Wait for the chain handles to be spawned
-    thread::sleep(Duration::from_secs(10));
 
     pad_client_ids(&handle_a, &handle_b, options.pad_client_id_a_to_b)?;
     pad_client_ids(&handle_b, &handle_a, options.pad_client_id_b_to_a)?;
@@ -196,7 +190,27 @@ pub fn spawn_chain_handle<Seed>(
     node: &FullNode,
 ) -> Result<impl ChainHandle, Error> {
     let chain_id = &node.chain_driver.chain_id;
-    let handle = registry.get_or_spawn(chain_id)?;
+    // Spawning needs the node RPC. Client creation also needs a committed
+    // block that the relayer can query through the handle.
+    let ready_handle = || -> Result<_, Error> {
+        let handle = registry.get_or_spawn(chain_id)?;
+        handle.query_application_status()?;
+        Ok(handle)
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let handle = loop {
+        match ready_handle() {
+            Ok(handle) => break handle,
+            Err(error) if Instant::now() >= deadline => {
+                return Err(error.wrap_err(format!("timed out waiting for chain {chain_id}")));
+            }
+            Err(error) => {
+                debug!("waiting for chain {chain_id}: {error}");
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    };
 
     add_keys_to_chain_handle(&handle, &node.wallets)?;
 
