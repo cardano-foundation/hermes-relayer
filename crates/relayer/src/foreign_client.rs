@@ -170,6 +170,11 @@ define_error! {
                 format_args!("error raised while updating client on chain {0}: {1}", e.chain_id, e.description)
             },
 
+        SupersededCardanoUpdate
+            { requested: Height, latest: Height }
+            [ RelayerError ]
+            |e| { format_args!("shared Cardano client advanced to {} while preparing update {}", e.latest, e.requested) },
+
         ProofHeightUnavailable
             {
                 client_id: ClientId,
@@ -2718,6 +2723,17 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
                     "shared client update",
                 ))
                 .map_err(|error| {
+                    // This call contains only the client update. A different
+                    // worker can advance the same client at another height.
+                    // Confirm that on chain instead of parsing Gateway text.
+                    if let Ok((state, _)) = self.validated_client_state() {
+                        let latest = state.latest_height();
+                        if latest.revision_number() == height.revision_number() && latest > height {
+                            return ForeignClientError::superseded_cardano_update(
+                                height, latest, error,
+                            );
+                        }
+                    }
                     ForeignClientError::client_update(
                         self.dst_chain.id(),
                         "failed submitting shared client update".into(),

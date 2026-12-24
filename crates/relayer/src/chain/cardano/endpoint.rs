@@ -14,7 +14,9 @@ use super::signing_policy::{
     SigningIntent, SigningPolicyLimits, TendermintSessionAction, TransactionSigningPolicy,
     ValidatedTendermintSessionAction,
 };
-use super::transaction_evaluator::{validate_key_only_transaction, OgmiosTransactionEvaluator};
+use super::transaction_evaluator::{
+    validate_key_only_transaction, BatchStatus, OgmiosTransactionEvaluator,
+};
 use super::utxo_resolver::{
     transaction_consumes_output_from, KupoInputResolver, TrustedUtxoOverlay,
 };
@@ -1179,24 +1181,31 @@ impl CardanoChainEndpoint {
         channel: &str,
         signed: &super::signer::SignedTransaction,
     ) -> Result<bool, Error> {
-        // Expiry alone is insufficient: an accepted transaction may still be
-        // waiting for the Gateway indexer. Require its inputs to be unspent too.
         match self
             .transaction_evaluator
-            .expired_transaction_is_unspent(&signed.cbor)
+            .batch_status(&signed.cbor, |input, slot| {
+                self.input_resolver.competing_wallet_spend(
+                    input,
+                    &self.signer_address,
+                    &signed.tx_hash,
+                    slot,
+                )
+            })
             .await
         {
-            Ok(true) => {
+            Ok(BatchStatus::Rebuild) => {
                 tracing::info!(%channel, tx_hash = %signed.tx_hash, "Expired funded batch was not included and can be rebuilt");
                 return Ok(false);
             }
-            Ok(false) => {}
+            Ok(BatchStatus::Live) => {
+                if let Err(error) = self.submit_signed_transaction(signed, false).await {
+                    tracing::warn!(%channel, tx_hash = %signed.tx_hash, %error,
+                        "Reconciling funded batch after submission error");
+                }
+            }
+            Ok(BatchStatus::ObserveOnly) => {}
             Err(error) => tracing::warn!(%channel, tx_hash = %signed.tx_hash, %error,
                 "Unable to prove batch expiry, retaining signed bytes and reconciling inclusion"),
-        }
-        if let Err(error) = self.submit_signed_transaction(signed, false).await {
-            tracing::warn!(%channel, tx_hash = %signed.tx_hash, %error,
-                "Reconciling funded batch after submission error");
         }
         let response = self.observe_signed_transaction(signed, true).await?;
         tracing::info!(%channel, tx_hash = %response.tx_hash, "Funded request batch included");

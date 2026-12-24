@@ -22,6 +22,7 @@ fn serve(
     records: Vec<Record>,
     commands: std_mpsc::Receiver<ServerCommand>,
     queries: Arc<AtomicUsize>,
+    miss_first: bool,
 ) {
     let responses: HashMap<_, _> = records
         .iter()
@@ -106,7 +107,13 @@ fn serve(
                             json!({})
                         }
                         "tx" => {
-                            queries.fetch_add(1, AtomicOrdering::SeqCst);
+                            if queries.fetch_add(1, AtomicOrdering::SeqCst) == 0 && miss_first {
+                                ws.send(Message::Text(json!({
+                                    "jsonrpc":"2.0", "id":request["id"],
+                                    "error":{"code":-32603,"message":"Internal error","data":"tx (fixture) not found"}
+                                }).to_string())).unwrap();
+                                continue;
+                            }
                             serde_json::to_value(
                                 responses
                                     .get(&request["params"]["hash"].to_string())
@@ -133,11 +140,41 @@ fn serve(
 
 #[test]
 fn committed_operations_survive_production_push_collection_and_reconnect() {
-    check_push_collection_and_reconnect(records());
-    check_push_collection_and_reconnect(v10_records());
+    check_push_collection_and_reconnect(records(), false);
+    check_push_collection_and_reconnect(v10_records(), false);
 }
 
-fn check_push_collection_and_reconnect(records: Vec<Record>) {
+#[test]
+fn index_lag_retries_on_the_same_subscription_and_keeps_later_events() {
+    check_push_collection_and_reconnect(records(), true);
+}
+
+#[test]
+fn block_fallback_requires_matching_bytes_position_and_result_count() {
+    let mut notification = TxInfo {
+        height: 3,
+        index: Some(1),
+        tx: vec![2],
+        result: TxResult {
+            log: None,
+            gas_wanted: None,
+            gas_used: None,
+            events: vec![],
+        },
+    };
+    let txs = [vec![1], vec![2]];
+    assert_eq!(result_index(&notification, &txs, 2), Some(1));
+    assert_eq!(result_index(&notification, &txs, 1), None);
+    notification.index = Some(0);
+    assert_eq!(result_index(&notification, &txs, 2), None);
+    notification.index = None;
+    assert_eq!(result_index(&notification, &txs, 2), Some(1));
+    assert_eq!(result_index(&notification, &[vec![2], vec![2]], 2), None);
+    notification.tx = vec![3];
+    assert_eq!(result_index(&notification, &txs, 2), None);
+}
+
+fn check_push_collection_and_reconnect(records: Vec<Record>, miss_first: bool) {
     let expected: Vec<_> = records
         .iter()
         .flat_map(|r| r.consensus_heights.clone().unwrap_or_default())
@@ -148,7 +185,8 @@ fn check_push_collection_and_reconnect(records: Vec<Record>) {
     let queries = Arc::new(AtomicUsize::new(0));
     let server_queries = queries.clone();
     let server_records = records.clone();
-    let server = thread::spawn(move || serve(listener, server_records, rx, server_queries));
+    let server =
+        thread::spawn(move || serve(listener, server_records, rx, server_queries, miss_first));
     let rt = Arc::new(TokioRuntime::new().unwrap());
     let (mut source, _control) = EventSource::new(
         ChainId::from_string("relayer-events-1"),
@@ -208,7 +246,10 @@ fn check_push_collection_and_reconnect(records: Vec<Record>) {
         .filter(|r| r.events.iter().any(|e| e.kind == "update_client"))
         .count()
         * 2;
-    assert_eq!(queries.load(AtomicOrdering::SeqCst), expected_queries);
+    assert_eq!(
+        queries.load(AtomicOrdering::SeqCst),
+        expected_queries + usize::from(miss_first)
+    );
     source.client.close().unwrap();
     rt.block_on(source.driver_handle).unwrap();
     drop(commands);

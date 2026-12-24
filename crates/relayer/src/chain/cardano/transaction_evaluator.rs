@@ -87,6 +87,13 @@ pub struct EvaluatedRedeemer {
     pub cpu: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BatchStatus {
+    Live,
+    ObserveOnly,
+    Rebuild,
+}
+
 /// Client for the Ogmios instance trusted by the local signing policy.
 #[derive(Clone)]
 pub struct OgmiosTransactionEvaluator {
@@ -353,31 +360,47 @@ impl OgmiosTransactionEvaluator {
         Ok(evaluated)
     }
 
-    /// Prove that an expired envelope has not spent either normal or collateral
-    /// inputs. Bracket the UTxO query with the same ledger tip, failing closed if
-    /// the node advances or rolls back between these independent HTTP queries.
-    pub(super) async fn expired_transaction_is_unspent(&self, cbor: &[u8]) -> Result<bool, Error> {
+    /// Expiry alone cannot distinguish a rejected transaction from a slow
+    /// indexer. Check every spend and collateral input at an unchanged tip.
+    pub(super) async fn batch_status<F, Fut>(
+        &self,
+        cbor: &[u8],
+        competing_wallet_spend: F,
+    ) -> Result<BatchStatus, Error>
+    where
+        F: Fn(TransactionOutRef, u64) -> Fut,
+        Fut: std::future::Future<Output = Result<bool, Error>>,
+    {
         let tx: MintedTx<'_> =
             minicbor::decode(cbor).map_err(|error| Error::CborDecode(error.to_string()))?;
         let Some(ttl) = tx.transaction_body.ttl else {
-            return Ok(false);
+            return Ok(BatchStatus::Live);
         };
         let tip = self.query_ledger("queryLedgerState/tip", None).await?;
-        if tip
-            .get("slot")
-            .and_then(JsonValue::as_u64)
-            .is_none_or(|slot| slot <= ttl)
-            || tip.get("id").and_then(JsonValue::as_str).is_none()
-        {
-            return Ok(false);
+        let Some(slot) = tip["slot"].as_u64() else {
+            return Ok(BatchStatus::Live);
+        };
+        if slot <= ttl {
+            return Ok(BatchStatus::Live);
         }
-        let references: Vec<_> = tx.transaction_body.inputs.iter()
-            .chain(tx.transaction_body.collateral.iter().flat_map(|inputs| inputs.iter()))
-            .map(|input| serde_json::json!({"transaction": {"id": input.transaction_id.to_string()}, "index": input.index}))
+        if tip["id"].as_str().is_none_or(str::is_empty) {
+            return Ok(BatchStatus::ObserveOnly);
+        }
+        let body = &tx.transaction_body;
+        let inputs: BTreeSet<_> = body
+            .inputs
+            .iter()
+            .chain(body.collateral.iter().flat_map(|inputs| inputs.iter()))
+            .map(TransactionOutRef::from_transaction_input)
             .collect();
-        if references.is_empty() {
-            return Ok(false);
-        }
+        let references: Vec<_> = inputs
+            .iter()
+            .map(|input| {
+                serde_json::json!({
+                    "transaction": {"id": input.transaction_id_hex()}, "index": input.output_index
+                })
+            })
+            .collect();
         let utxos = self
             .query_ledger(
                 "queryLedgerState/utxo",
@@ -385,16 +408,29 @@ impl OgmiosTransactionEvaluator {
             )
             .await?;
         let Some(utxos) = utxos.as_array() else {
-            return Ok(false);
+            return Ok(BatchStatus::ObserveOnly);
         };
-        if !references.iter().all(|input| {
-            utxos.iter().any(|utxo| {
-                utxo["transaction"] == input["transaction"] && utxo["index"] == input["index"]
-            })
-        }) {
-            return Ok(false);
+        let mut live_spend = false;
+        for (input, reference) in inputs.into_iter().zip(references) {
+            if utxos.iter().any(|utxo| {
+                utxo["transaction"] == reference["transaction"]
+                    && utxo["index"] == reference["index"]
+            }) {
+                live_spend |= body
+                    .inputs
+                    .iter()
+                    .any(|i| TransactionOutRef::from_transaction_input(i) == input);
+            } else if !competing_wallet_spend(input, slot).await? {
+                return Ok(BatchStatus::ObserveOnly);
+            }
         }
-        Ok(self.query_ledger("queryLedgerState/tip", None).await? == tip)
+        // A live regular input rules out successful execution on this ledger.
+        // Recheck after Kupo too, in case the node rolled back or advanced.
+        if live_spend && self.query_ledger("queryLedgerState/tip", None).await? == tip {
+            Ok(BatchStatus::Rebuild)
+        } else {
+            Ok(BatchStatus::ObserveOnly)
+        }
     }
 
     async fn query_ledger(
@@ -1221,7 +1257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expiry_requires_unspent_normal_and_collateral_inputs_at_unchanged_tip() {
+    async fn expiry_requires_live_inputs_or_proven_wallet_conflict_at_unchanged_tip() {
         let tip = serde_json::json!({"slot":101,"id":"aa".repeat(32)});
         let inputs = serde_json::json!([
             {"transaction":{"id":"11".repeat(32)},"index":0},
@@ -1254,11 +1290,49 @@ mod tests {
             let client = OgmiosTransactionEvaluator::new_with_security(&url, None, None).unwrap();
             assert_eq!(
                 client
-                    .expired_transaction_is_unspent(&expiring_transaction())
+                    .batch_status(&expiring_transaction(), |_, _| async { Ok(false) })
                     .await
                     .unwrap(),
-                expected
+                if expected {
+                    BatchStatus::Rebuild
+                } else {
+                    BatchStatus::ObserveOnly
+                }
             );
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_batch_releases_only_with_a_live_spend_and_confirmed_conflict() {
+        let tip = serde_json::json!({"slot":101,"id":"aa".repeat(32)});
+        let funded = serde_json::json!([{"transaction":{"id":"11".repeat(32)},"index":0}]);
+        for (live, after, expected) in [
+            (funded.clone(), Some(tip.clone()), BatchStatus::Rebuild),
+            (
+                funded,
+                Some(serde_json::json!({"slot":101,"id":"bb".repeat(32)})),
+                BatchStatus::ObserveOnly,
+            ),
+            (serde_json::json!([]), None, BatchStatus::ObserveOnly),
+        ] {
+            let mut replies = vec![
+                ("queryLedgerState/tip", tip.clone()),
+                ("queryLedgerState/utxo", live),
+            ];
+            if let Some(after) = after {
+                replies.push(("queryLedgerState/tip", after));
+            }
+            let (url, server) = mock_ledger(replies);
+            let client = OgmiosTransactionEvaluator::new_with_security(&url, None, None).unwrap();
+            let status = client
+                .batch_status(&expiring_transaction(), |input, slot| async move {
+                    assert_eq!(slot, 101);
+                    Ok(input.transaction_id == [0x22; 32] && input.output_index == 1)
+                })
+                .await
+                .unwrap();
+            assert_eq!(status, expected);
             server.join().unwrap();
         }
     }
@@ -1272,10 +1346,13 @@ mod tests {
         ] {
             let (url, server) = mock_ledger(vec![("queryLedgerState/tip", tip)]);
             let client = OgmiosTransactionEvaluator::new_with_security(&url, None, None).unwrap();
-            assert!(!client
-                .expired_transaction_is_unspent(&expiring_transaction())
-                .await
-                .unwrap());
+            assert_ne!(
+                client
+                    .batch_status(&expiring_transaction(), |_, _| async { Ok(false) })
+                    .await
+                    .unwrap(),
+                BatchStatus::Rebuild
+            );
             server.join().unwrap();
         }
     }

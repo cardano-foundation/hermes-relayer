@@ -1,5 +1,5 @@
 use alloc::collections::BTreeMap as HashMap;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeSet, VecDeque};
 use ibc_relayer_types::core::ics04_channel::packet::Sequence;
 use std::ops::Sub;
 use std::time::{Duration, Instant};
@@ -846,6 +846,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             self.channel.connection_delay,
         );
 
+        let pending = self.cardano_unreceived(input.iter())?;
         for event_with_height in input {
             trace!(event = %event_with_height, "processing event");
 
@@ -896,7 +897,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     }
                 }
                 IbcEvent::SendPacket(ref event) => {
-                    if self.send_packet_event_handled(event)? {
+                    if self.send_packet_event_handled(event, pending.as_ref())? {
                         debug!(?event, "SendPacket event has already been handled");
 
                         (None, None)
@@ -1202,18 +1203,43 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         }
     }
 
-    /// Checks if a sent packet has been received on destination.
-    fn send_packet_received_on_dst(&self, packet: &Packet) -> Result<bool, LinkError> {
-        let unreceived_packet = self
-            .dst_chain()
+    /// One receipt snapshot per pass on this path. Never reuse it across
+    /// submissions, proof replacements, or queue refreshes.
+    fn cardano_unreceived<'a>(
+        &self,
+        events: impl Iterator<Item = &'a IbcEventWithHeight>,
+    ) -> Result<Option<BTreeSet<Sequence>>, LinkError> {
+        if self.ordered_channel() {
+            return Ok(None);
+        }
+        let sequences: Vec<_> = events
+            .filter_map(|item| match &item.event {
+                IbcEvent::SendPacket(send) => Some(send.packet.sequence),
+                _ => None,
+            })
+            .unique()
+            .collect();
+        if sequences.len() < 2 {
+            return Ok(None);
+        }
+        let Ok(config @ ChainConfig::Cardano(_)) = self.dst_chain().config() else {
+            return Ok(None);
+        };
+        let mut pending = BTreeSet::new();
+        for chunk in sequences.chunks(config.query_packets_chunk_size().max(1)) {
+            pending.extend(self.query_unreceived(chunk.to_vec())?);
+        }
+        Ok(Some(pending))
+    }
+
+    fn query_unreceived(&self, sequences: Vec<Sequence>) -> Result<Vec<Sequence>, LinkError> {
+        self.dst_chain()
             .query_unreceived_packets(QueryUnreceivedPacketsRequest {
                 port_id: self.dst_port_id().clone(),
                 channel_id: self.dst_channel_id().clone(),
-                packet_commitment_sequences: vec![packet.sequence],
+                packet_commitment_sequences: sequences,
             })
-            .map_err(LinkError::relayer)?;
-
-        Ok(unreceived_packet.is_empty())
+            .map_err(LinkError::relayer)
     }
 
     /// Checks if a packet commitment has been cleared on source.
@@ -1236,9 +1262,16 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     }
 
     /// Checks if a send packet event has already been handled (e.g. by another relayer).
-    fn send_packet_event_handled(&self, sp: &SendPacket) -> Result<bool, LinkError> {
-        Ok(self.send_packet_received_on_dst(&sp.packet)?
-            || self.send_packet_commitment_cleared_on_src(&sp.packet)?)
+    fn send_packet_event_handled(
+        &self,
+        sp: &SendPacket,
+        pending: Option<&BTreeSet<Sequence>>,
+    ) -> Result<bool, LinkError> {
+        let received = match pending {
+            Some(sequences) => !sequences.contains(&sp.packet.sequence),
+            None => self.query_unreceived(vec![sp.packet.sequence])?.is_empty(),
+        };
+        Ok(received || self.send_packet_commitment_cleared_on_src(&sp.packet)?)
     }
 
     /// Checks if an acknowledgement for the given packet has been received on
@@ -1978,6 +2011,13 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         while let Some(od) = ready.pop_front() {
             match self.relay_from_operational_data::<relay_sender::AsyncSender>(od.clone()) {
                 Ok(reply) => self.enqueue_pending_tx(reply, od),
+                Err(error)
+                    if self.unordered_channel() && error.superseded_cardano_update().is_some() =>
+                {
+                    // Keep the unsent batch for refresh without stalling later packets.
+                    debug!(%error, "waiting for a usable shared client root");
+                    unprocessed.push_back(od);
+                }
                 Err(error) => {
                     if error.is_retryable_preparation() {
                         unprocessed.push_back(od);
@@ -2201,6 +2241,11 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         // to source operational data.
         let mut all_dst_odata = self.dst_operational_data.clone_vec();
 
+        let pending = self.cardano_unreceived(
+            all_dst_odata
+                .iter()
+                .flat_map(|od| od.batch.iter().map(|msg| &msg.event_with_height)),
+        )?;
         let mut timed_out: HashMap<usize, OperationalData> = HashMap::default();
 
         // For each operational data targeting the destination chain...
@@ -2216,7 +2261,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 match &event_with_height.event {
                     IbcEvent::SendPacket(event) => {
                         // Catch any SendPacket event that timed-out
-                        if self.send_packet_event_handled(event)? {
+                        if self.send_packet_event_handled(event, pending.as_ref())? {
                             debug!(?event, "SendPacket event has already been handled");
                         } else if let Some(new_msg) =
                             self.build_timeout_from_send_packet_event(event, &dst_status)?
