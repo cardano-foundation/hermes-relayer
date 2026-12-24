@@ -17,13 +17,23 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     ) -> Result<T, LinkError> {
         use crate::foreign_client::HasExpiredOrFrozenError;
 
-        let missing = match prepare(operation) {
+        let (missing, cosmos_source) = match prepare(operation) {
             Err(error)
                 if error.unavailable_cardano_proof_height() == Some(operation.proofs_height)
                     && eligible(operation)
                     && matches!(self.src_chain().config(), Ok(ChainConfig::Cardano(_))) =>
             {
-                error
+                (error, false)
+            }
+            Err(error)
+                if error.superseded_cardano_update()
+                    == Some(operation.proofs_height.increment())
+                    && self.unordered_channel()
+                    && eligible(operation)
+                    && matches!(self.src_chain().config(), Ok(ChainConfig::CosmosSdk(_)))
+                    && matches!(self.dst_chain().config(), Ok(ChainConfig::Cardano(_))) =>
+            {
+                (error, true)
             }
             result => return result,
         };
@@ -42,12 +52,18 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             return Err(missing);
         }
 
-        // Cardano proofs use the retained height itself. A later checkpoint
-        // alone cannot authenticate a packet.
-        let retained = match self.restore_dst_client().retained_proof_heights(
-            minimum.max(operation.proofs_height.increment()),
-            source.height,
-        ) {
+        // A Cosmos proof at h is authenticated by header h+1. Cardano
+        // proofs use the retained height itself.
+        let first = minimum.max(operation.proofs_height.increment());
+        let first_header = if cosmos_source {
+            first.increment()
+        } else {
+            first
+        };
+        let retained = match self
+            .restore_dst_client()
+            .retained_proof_heights(first_header, source.height)
+        {
             Ok(heights) => heights,
             Err(error) if error.is_expired_or_frozen_error() => {
                 return Err(LinkError::client(error))
@@ -64,7 +80,15 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             .dst_chain()
             .query_application_status()
             .map_err(|e| LinkError::query(self.dst_chain().id(), e))?;
-        for height in retained {
+        for header in retained {
+            let height = if cosmos_source {
+                let Ok(query) = header.decrement() else {
+                    continue;
+                };
+                query
+            } else {
+                header
+            };
             match self.reprove_cardano_operation(operation, height, &destination) {
                 Ok(Some(rebuilt)) => {
                     info!(from = %operation.proofs_height, to = %height,
@@ -191,8 +215,13 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     if event
                         .packet
                         .timed_out(&destination.timestamp, destination.height)
-                        || self.send_packet_event_handled(event)?
                     {
+                        return Ok(None);
+                    }
+                    if self.send_packet_event_handled(event)? {
+                        if !cardano_source && self.unordered_channel() {
+                            continue;
+                        }
                         return Ok(None);
                     }
                     let (value, proof) = self
@@ -211,6 +240,9 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 }
                 IbcEvent::WriteAcknowledgement(event) => {
                     if self.write_ack_event_handled(event)? {
+                        if !cardano_source && self.unordered_channel() {
+                            continue;
+                        }
                         return Ok(None);
                     }
                     let (value, proof) = self
@@ -271,7 +303,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 msg,
             });
         }
-        Ok(Some(rebuilt))
+        Ok((!rebuilt.batch.is_empty()).then_some(rebuilt))
     }
 
     /// Give the Cardano adapter all compatible ready ACKs in one request. It

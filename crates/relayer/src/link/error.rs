@@ -201,7 +201,17 @@ impl LinkError {
             .then_some(proof.height)
     }
 
-    /// These errors come from reads, not from a transaction submission.
+    pub(super) fn superseded_cardano_update(&self) -> Option<Height> {
+        let LinkErrorDetail::Client(error) = self.detail() else {
+            return None;
+        };
+        match &error.source {
+            ForeignClientErrorDetail::SupersededCardanoUpdate(update) => Some(update.requested),
+            _ => None,
+        }
+    }
+
+    /// No packet has been submitted on these preparation failures.
     pub(crate) fn is_retryable_preparation(&self) -> bool {
         match self.detail() {
             LinkErrorDetail::Query(_) => true,
@@ -209,6 +219,7 @@ impl LinkError {
                 matches!(
                     &error.source,
                     ForeignClientErrorDetail::SourceQuery(_)
+                        | ForeignClientErrorDetail::SupersededCardanoUpdate(_)
                         | ForeignClientErrorDetail::ClientQuery(_)
                 ) || self.unavailable_cardano_proof_height().is_some()
             }

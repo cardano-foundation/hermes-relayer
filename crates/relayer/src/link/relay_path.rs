@@ -1978,6 +1978,13 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         while let Some(od) = ready.pop_front() {
             match self.relay_from_operational_data::<relay_sender::AsyncSender>(od.clone()) {
                 Ok(reply) => self.enqueue_pending_tx(reply, od),
+                Err(error)
+                    if self.unordered_channel() && error.superseded_cardano_update().is_some() =>
+                {
+                    // Keep the unsent batch for refresh without stalling later packets.
+                    debug!(%error, "waiting for a usable shared client root");
+                    unprocessed.push_back(od);
+                }
                 Err(error) => {
                     if error.is_retryable_preparation() {
                         unprocessed.push_back(od);

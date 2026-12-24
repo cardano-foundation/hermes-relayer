@@ -30,6 +30,7 @@ struct Replies {
     missing_proof: Option<Sequence>,
     submitted: Vec<Any>,
     submission_error: bool,
+    already_received: Option<Sequence>,
 }
 
 fn height(n: u64) -> Height {
@@ -133,9 +134,12 @@ fn runtime(
                         .unwrap();
                 }
                 ChainRequest::QueryUnreceivedPackets { request, reply_to } => {
-                    reply_to
-                        .send(Ok(request.packet_commitment_sequences))
-                        .unwrap();
+                    let pending = request
+                        .packet_commitment_sequences
+                        .into_iter()
+                        .filter(|sequence| state.already_received != Some(*sequence))
+                        .collect();
+                    reply_to.send(Ok(pending)).unwrap();
                 }
                 ChainRequest::QueryUnreceivedAcknowledgement { request, reply_to } => {
                     reply_to.send(Ok(request.packet_ack_sequences)).unwrap();
@@ -170,7 +174,6 @@ fn runtime(
                         reply_to.send(Ok((vec![1; 32], None))).unwrap();
                         continue;
                     };
-                    assert_eq!(side, 0);
                     assert!(matches!(include_proof, IncludeProof::Yes));
                     state.proof_queries.push((height, request.sequence));
                     // ICS-04 commitment for the packet in preparation_test_packet.
@@ -1148,5 +1151,61 @@ fn collected_cardano_operations_survive_client_query_failure() {
     assert_eq!(retained[0].batch[0].msg.value, vec![28]);
     assert_eq!(retained[1].batch[0].msg.value, vec![29]);
     assert_eq!(fixture.replies.lock().unwrap().submitted.len(), 0);
+    fixture.finish();
+}
+
+fn superseded_update() -> LinkError {
+    LinkError::client(ForeignClientError::superseded_cardano_update(
+        height(34),
+        height(40),
+        RelayerError::send_tx("shared update failed".into()),
+    ))
+}
+
+#[test]
+fn superseded_update_reproves_only_outstanding_receives_at_the_accepted_header() {
+    use ibc_proto::ibc::core::channel::v1::MsgRecvPacket;
+    let fixture = Fixture::new(true);
+    {
+        let mut state = fixture.replies.lock().unwrap();
+        state.roots = vec![height(34), height(40)];
+        state.already_received = Some(11.into());
+    }
+    let mut op = preparation_test_packet(11);
+    op.batch.extend(preparation_test_packet(12).batch);
+    fixture
+        .path
+        .prepare_with_cardano_proof_retry(&mut op, |ready| {
+            if ready.proofs_height == height(33) {
+                return Err(superseded_update());
+            }
+            assert_eq!(ready.proofs_height, height(39));
+            assert_eq!(ready.batch.len(), 1);
+            let receive = MsgRecvPacket::decode(ready.batch[0].msg.value.as_slice()).unwrap();
+            assert_eq!(receive.packet.unwrap().sequence, 12);
+            assert_eq!(receive.proof_height, Some(height(40).into()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        fixture.replies.lock().unwrap().proof_queries,
+        vec![(height(39), 12.into())]
+    );
+    fixture.finish();
+}
+
+#[test]
+fn unavailable_replacement_keeps_the_original_receive_retryable() {
+    let fixture = Fixture::new(true);
+    fixture.replies.lock().unwrap().roots = vec![height(34)];
+    let mut op = preparation_test_packet(11);
+    let error = fixture
+        .path
+        .prepare_with_cardano_proof_retry(&mut op, |_| Err::<(), _>(superseded_update()))
+        .unwrap_err();
+    assert!(error.is_retryable_preparation());
+    assert_eq!(op.proofs_height, height(33));
+    assert_eq!(op.batch.len(), 1);
+    assert!(fixture.replies.lock().unwrap().submitted.is_empty());
     fixture.finish();
 }
