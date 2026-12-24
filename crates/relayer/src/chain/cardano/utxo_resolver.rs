@@ -454,17 +454,16 @@ impl KupoInputResolver {
         Ok(raw)
     }
 
-    async fn resolve_transaction_outputs(
+    async fn transaction_matches<T: serde::de::DeserializeOwned>(
         &self,
-        transaction_id: [u8; 32],
-        requested_indexes: &BTreeSet<u64>,
-        resolved: &mut BTreeMap<TransactionOutRef, ResolvedInput>,
-    ) -> Result<(), Error> {
-        let transaction_id_hex = hex::encode(transaction_id);
+        transaction_id_hex: &str,
+        filter: &str,
+    ) -> Result<Vec<T>, Error> {
         let url = format!(
-            "{}/matches/*@{}?unspent",
+            "{}/matches/*@{}{}",
             self.endpoint.as_str().trim_end_matches('/'),
-            transaction_id_hex
+            transaction_id_hex,
+            filter
         );
         let mut request = self.client.get(url).header(ACCEPT, KUPO_ACCEPT);
         if let Some(api_key) = &self.api_key {
@@ -510,12 +509,51 @@ impl KupoInputResolver {
             }
             body.extend_from_slice(&chunk);
         }
-        let matches: Vec<KupoMatch> = serde_json::from_slice(&body).map_err(|error| {
+        serde_json::from_slice(&body).map_err(|error| {
             Error::Query(format!(
                 "trusted Kupo returned malformed output data for transaction {transaction_id_hex}: {error}"
             ))
-        })?;
+        })
+    }
 
+    /// Only a different transaction spending our own wallet output explains
+    /// a missing input. Never substitute a spend of a funded request.
+    pub(super) async fn competing_wallet_spend(
+        &self,
+        input: TransactionOutRef,
+        signer: &str,
+        batch: &str,
+        tip_slot: u64,
+    ) -> Result<bool, Error> {
+        let hash = input.transaction_id_hex();
+        let outputs: Vec<SpentOutput> = self.transaction_matches(&hash, "?spent").await?;
+        let mut matching = outputs
+            .iter()
+            .filter(|output| output.output_index == input.output_index);
+        let Some(output) = matching.next() else {
+            return Ok(false);
+        };
+        let Some(spend) = &output.spent_at else {
+            return Ok(false);
+        };
+        Ok(matching.next().is_none()
+            && output.transaction_id == hash
+            && output.address == signer
+            && spend.slot_no <= tip_slot
+            && decode_fixed_hex::<32>(&spend.transaction_id, "Kupo spending transaction")?
+                != decode_fixed_hex::<32>(batch, "signed batch")?)
+    }
+
+    async fn resolve_transaction_outputs(
+        &self,
+        transaction_id: [u8; 32],
+        requested_indexes: &BTreeSet<u64>,
+        resolved: &mut BTreeMap<TransactionOutRef, ResolvedInput>,
+    ) -> Result<(), Error> {
+        let transaction_id_hex = hex::encode(transaction_id);
+        let matches: Vec<KupoMatch> = self
+            .transaction_matches(&transaction_id_hex, "?unspent")
+            .await?;
         for matched in matches {
             let matched_transaction_id =
                 decode_fixed_hex::<32>(&matched.transaction_id, "Kupo transaction id")?;
@@ -806,6 +844,20 @@ fn collect_out_refs<'a>(
         }
     }
     Ok(out_refs)
+}
+
+#[derive(Deserialize)]
+struct SpentOutput {
+    transaction_id: String,
+    output_index: u64,
+    address: String,
+    spent_at: Option<KupoSpend>,
+}
+
+#[derive(Deserialize)]
+struct KupoSpend {
+    transaction_id: String,
+    slot_no: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1117,6 +1169,14 @@ mod tests {
         response_body: String,
         expected_api_key: Option<&str>,
     ) -> (String, thread::JoinHandle<()>) {
+        mock_matches(response_body, expected_api_key, "unspent")
+    }
+
+    fn mock_matches(
+        response_body: String,
+        expected_api_key: Option<&str>,
+        filter: &'static str,
+    ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let expected_api_key = expected_api_key.map(str::to_string);
@@ -1136,7 +1196,7 @@ mod tests {
             }
             let request = String::from_utf8(request).unwrap();
             assert!(request.starts_with(&format!(
-                "GET /matches/*@{}?unspent HTTP/1.1",
+                "GET /matches/*@{}?{filter} HTTP/1.1",
                 "11".repeat(32)
             )));
             assert!(request
@@ -1213,6 +1273,33 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[tokio::test]
+    async fn wallet_conflict_needs_an_exact_output_spent_by_a_different_transaction() {
+        let wallet = json!({"transaction_id":"11".repeat(32), "output_index":3, "address":"relayer",
+            "spent_at":{"transaction_id":"22".repeat(32), "slot_no":100}});
+        let input = TransactionOutRef {
+            transaction_id: [0x11; 32],
+            output_index: 3,
+        };
+        for (body, signer, batch, slot, expected) in [
+            (json!([wallet]), "relayer", "33", 101, true),
+            (json!([wallet]), "relayer", "22", 101, false),
+            (json!([wallet]), "guard", "33", 101, false),
+            (json!([wallet]), "relayer", "33", 99, false),
+            (json!([wallet, wallet]), "relayer", "33", 101, false),
+            (json!([]), "relayer", "33", 101, false),
+        ] {
+            let (url, server) = mock_matches(body.to_string(), None, "spent");
+            let resolver = KupoInputResolver::new_with_security(&url, None, None).unwrap();
+            let conflict = resolver
+                .competing_wallet_spend(input.clone(), signer, &batch.repeat(32), slot)
+                .await
+                .unwrap();
+            assert_eq!(conflict, expected);
+            server.join().unwrap();
+        }
     }
 
     #[tokio::test]
