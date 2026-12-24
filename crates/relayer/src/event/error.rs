@@ -41,6 +41,10 @@ define_error! {
         ChannelRecvFailed
             |_| { "event source: internal message-passing failure: could not receive message" },
 
+        MissedTransaction
+            { height: i64, reason: String }
+            |e| { format!("could not recover transaction at height {}: {}", e.height, e.reason) },
+
         SubscriptionCancelled
             [ TraceError<RpcError> ]
             |_| { "subscription cancelled" },

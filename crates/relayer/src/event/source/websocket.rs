@@ -335,6 +335,11 @@ impl EventSource {
 
             match result {
                 Ok(batch) => self.broadcast_batch(batch),
+                Err(e) if matches!(e.detail(), ErrorDetail::MissedTransaction(_)) => {
+                    // A lookup failed, but the socket can still carry the rest of this block.
+                    error!(%e, "requesting packet recovery");
+                    self.propagate_error(e);
+                }
                 Err(e) => {
                     if let ErrorDetail::SubscriptionCancelled(reason) = e.detail() {
                         error!("subscription cancelled, reason: {}", reason);
@@ -398,6 +403,81 @@ impl EventSource {
     }
 }
 
+fn index_pending(error: &tendermint_rpc::Error) -> bool {
+    matches!(error.detail(), tendermint_rpc::error::ErrorDetail::Response(e)
+        if e.source.code() == tendermint_rpc::Code::InternalError
+        && e.source.data().is_some_and(|data| data.starts_with("tx (") && data.ends_with(") not found")))
+}
+
+/// CometBFT can publish the event before its hash index catches up. Keep
+/// reading this subscription so later sends in the same block are preserved.
+async fn committed_update(
+    client: &WebSocketClient,
+    tx: &tendermint_rpc::event::TxInfo,
+) -> Result<tendermint::abci::types::ExecTxResult> {
+    use sha2::{Digest, Sha256};
+    let hash = tendermint::Hash::Sha256(Sha256::digest(&tx.tx).into());
+    let missed = |reason| Error::missed_transaction(tx.height, reason);
+    for delay in [0, 100, 200, 400] {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        match client.tx(hash, false).await {
+            Ok(committed) => {
+                if committed.hash != hash
+                    || committed.tx != tx.tx
+                    || i64::from(committed.height) != tx.height
+                {
+                    return Err(missed("transaction does not match notification".into()));
+                }
+                return Ok(committed.tx_result);
+            }
+            Err(error) if index_pending(&error) => continue,
+            Err(error) => return Err(Error::rpc(error)),
+        }
+    }
+
+    // A block and its execution results do not require the transaction index.
+    // Match both the height and the transaction bytes before using the result.
+    let height =
+        tendermint::block::Height::try_from(tx.height).map_err(|e| missed(e.to_string()))?;
+    let (block, results) = tokio::try_join!(client.block(height), client.block_results(height))
+        .map_err(|e| missed(e.to_string()))?;
+    if block.block.header.height != height || results.height != height {
+        return Err(missed("mismatched block height".into()));
+    }
+    let txs = &block.block.data;
+    let results = results.txs_results.unwrap_or_default();
+    let index = result_index(tx, txs, results.len())
+        .ok_or_else(|| missed("block does not match transaction notification".into()))?;
+    results
+        .into_iter()
+        .nth(index)
+        .ok_or_else(|| missed("missing block result".into()))
+}
+
+fn result_index(
+    tx: &tendermint_rpc::event::TxInfo,
+    txs: &[Vec<u8>],
+    results: usize,
+) -> Option<usize> {
+    if results != txs.len() {
+        return None;
+    }
+    let index = match tx.index {
+        Some(i) => usize::try_from(i).ok()?,
+        None => {
+            let mut matches = txs.iter().enumerate().filter(|(_, bytes)| **bytes == tx.tx);
+            let (index, _) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            index
+        }
+    };
+    (txs.get(index)? == &tx.tx).then_some(index)
+}
+
 /// Collect the IBC events from an RPC event
 /// Convert a stream of RPC event into a stream of event batches
 fn stream_batches(
@@ -427,14 +507,11 @@ fn stream_batches(
                             })
                     });
                     if probabilistic {
-                        use sha2::{Digest, Sha256};
-                        let hash = tendermint::Hash::Sha256(Sha256::digest(&tx_result.tx).into());
-                        let committed = client.tx(hash, false).await.map_err(Error::rpc)?;
-                        if committed.tx_result.code.is_err() {
+                        let committed = committed_update(&client, tx_result).await?;
+                        if committed.code.is_err() {
                             return Ok(stream::iter(Vec::new()));
                         }
-                        tx_result.result.events = committed.tx_result.events;
-                        tx_result.tx = committed.tx;
+                        tx_result.result.events = committed.events;
                         rpc_event
                             .events
                             .get_or_insert_with(Default::default)

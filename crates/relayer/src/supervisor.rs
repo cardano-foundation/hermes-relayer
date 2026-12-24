@@ -1187,8 +1187,11 @@ fn handle_batch<Chain: ChainHandle>(
                 error!("error during batch processing: {}", e);
             }
         }
-        Err(EventError(EventErrorDetail::SubscriptionCancelled(_), _)) => {
-            warn!("event subscription was cancelled, clearing pending packets");
+        Err(EventError(
+            EventErrorDetail::SubscriptionCancelled(_) | EventErrorDetail::MissedTransaction(_),
+            _,
+        )) => {
+            warn!("event collection interrupted, clearing pending packets");
 
             let _ = clear_pending_packets(workers, &chain_id)
                 .map_err(|e| error!("error during clearing pending packets: {}", e));
