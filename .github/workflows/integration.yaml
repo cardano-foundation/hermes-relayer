@@ -39,23 +39,23 @@ concurrency:
 
 jobs:
   integration-test:
-    name: integration-test (${{ matrix.chain.package }}, ${{ matrix.partition }}/3)
+    name: integration-test (${{ matrix.package }}, ${{ matrix.partition }}/${{ matrix.partitions }})
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3]
-        chain:
+        package: [ibc-go-v8-simapp, ibc-go-v10-simapp]
+        partition: [1, 2, 3, 4, 5]
+        exclude:
+          - { package: ibc-go-v10-simapp, partition: 4 }
+          - { package: ibc-go-v10-simapp, partition: 5 }
+        include:
           - package: ibc-go-v8-simapp
-            command: simd
-            account_prefix: cosmos
-            native_token: stake
+            partitions: 5
             features: ica,ics29-fee,new-register-interchain-account,channel-upgrade,authz
           - package: ibc-go-v10-simapp
-            command: simd
-            account_prefix: cosmos
-            native_token: stake
+            partitions: 3
             features: ica,new-register-interchain-account,authz,no-denom-trace
 
     steps:
@@ -75,26 +75,27 @@ jobs:
         uses: arduino/setup-protoc@v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build integration tests
-        run: >-
-          cargo test -p ibc-integration-test
-          --features=${{ matrix.chain.features }} --no-fail-fast --no-run
       - name: Install cargo-nextest
         run: >-
           curl -LsSf
           https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.148/cargo-nextest-0.9.148-x86_64-unknown-linux-gnu.tar.gz
           | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+      - name: Build and group integration tests
+        shell: bash
+        run: |
+          cargo nextest list -p ibc-integration-test --features=${{ matrix.features }} --message-format json |
+            python3 ci/integration-group.py ${{ matrix.partition }}/${{ matrix.partitions }} > "$RUNNER_TEMP/tests"
       - name: Run integration test
         env:
           RUST_LOG: info
           RUST_BACKTRACE: 1
           NO_COLOR_LOG: 1
           NEXTEST_RETRIES: 2
-          CHAIN_COMMAND_PATHS: ${{ matrix.chain.command }}
-          ACCOUNT_PREFIXES: ${{ matrix.chain.account_prefix }}
-          NATIVE_TOKENS: ${{ matrix.chain.native_token }}
+          CHAIN_COMMAND_PATHS: simd
+          ACCOUNT_PREFIXES: cosmos
+          NATIVE_TOKENS: stake
         run: |
-            nix shell .#python .#${{ matrix.chain.package }} -c \
-              cargo nextest run -p ibc-integration-test --no-fail-fast --failure-output final --test-threads=2 \
-              --partition hash:${{ matrix.partition }}/3 \
-              --features=${{ matrix.chain.features }}
+          mapfile -t tests < "$RUNNER_TEMP/tests"
+          nix shell .#python .#${{ matrix.package }} -c \
+            cargo nextest run -p ibc-integration-test --no-fail-fast --failure-output final --test-threads=2 \
+            --features=${{ matrix.features }} -- --exact "${tests[@]}"
