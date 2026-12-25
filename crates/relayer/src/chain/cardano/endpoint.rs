@@ -1183,10 +1183,12 @@ impl CardanoChainEndpoint {
     ) -> Result<bool, Error> {
         match self
             .transaction_evaluator
-            .batch_status(&signed.cbor, |input, slot| {
-                self.input_resolver.competing_wallet_spend(
+            .batch_status(&signed.cbor, |input, slot, tx| {
+                let guard = self.signing_policy.shared_batch_guard(tx, &input);
+                self.input_resolver.competing_batch_spend(
                     input,
                     &self.signer_address,
+                    guard,
                     &signed.tx_hash,
                     slot,
                 )

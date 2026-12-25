@@ -247,6 +247,31 @@ fn mint_redeemer<'a>(
 }
 
 impl TransactionSigningPolicy {
+    // Funded requests and shared packet state have the same guard address.
+    // Only the signed sequencer and lane spends can be replaced after a conflict.
+    pub(crate) fn shared_batch_guard(
+        &self,
+        tx: &MintedTx<'_>,
+        input: &TransactionOutRef,
+    ) -> Option<&[u8]> {
+        let body = &tx.transaction_body;
+        if body
+            .collateral
+            .iter()
+            .flatten()
+            .any(|collateral| TransactionOutRef::from_transaction_input(collateral) == *input)
+        {
+            return None;
+        }
+        let action =
+            spend_redeemer_for_input(body, tx.transaction_witness_set.redeemer.as_deref()?, input)
+                .ok()?;
+        [2, 3]
+            .into_iter()
+            .any(|tag| constructor_fields(action, tag).is_some_and(|fields| fields.is_empty()))
+            .then_some(self.packet_lanes.guard.as_slice())
+    }
+
     pub(super) fn validate_packet_lanes<F>(
         &self,
         body: &pallas_primitives::conway::MintedTransactionBody<'_>,

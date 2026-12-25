@@ -142,6 +142,29 @@ fn native_packet_transactions_pass_with_only_their_executed_script_references() 
 }
 
 #[test]
+fn only_the_sequencer_and_lane_can_explain_a_shared_guard_conflict() {
+    let fixture = Fixture::load("send");
+    fixture.validate(&fixture.bytes).unwrap();
+    let tx = minicbor::decode(&fixture.bytes).unwrap();
+    let mut shared = 0;
+    for (reference, input) in &fixture.resolved.regular {
+        let guard = fixture.policy.shared_batch_guard(&tx, reference);
+        if Some(reference.transaction_id) == fixture.intent.funded_intent
+            || input.address == hex::decode(&fixture.signer).unwrap()
+        {
+            assert!(guard.is_none());
+        } else {
+            assert_eq!(guard, Some(input.address.as_slice()));
+            shared += 1;
+        }
+    }
+    assert_eq!(shared, 2);
+    for reference in fixture.resolved.collateral.keys() {
+        assert!(fixture.policy.shared_batch_guard(&tx, reference).is_none());
+    }
+}
+
+#[test]
 fn successful_acknowledgement_signing_does_not_require_the_funds_policy() {
     use pallas_primitives::conway::{RedeemerTag, Redeemers, RedeemersKey, RedeemersValue};
 
