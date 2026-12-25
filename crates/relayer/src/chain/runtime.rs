@@ -457,7 +457,7 @@ where
                         tracked_msgs,
                         reply_to,
                     } => {
-                        let _ = reply_to.send(endpoint.send_messages_and_wait_commit(tracked_msgs));
+                        endpoint.submit_packet_commit(tracked_msgs, reply_to);
                     }
                     ChainRequest::SendMessagesAndWaitCheckTx {
                         tracked_msgs,

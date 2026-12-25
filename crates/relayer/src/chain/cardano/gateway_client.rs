@@ -765,9 +765,10 @@ impl GatewayClient {
     pub async fn query_consensus_state_heights(
         &self,
         request: QueryConsensusStateHeightsRequest,
+        at: Height,
     ) -> Result<QueryConsensusStateHeightsResponse, Error> {
         let mut client = ClientQueryClient::new(self.proof_channel.clone());
-        let request = tonic::Request::new(request);
+        let request = Self::request_with_query_height(request, Some(at))?;
         let response = client.consensus_state_heights(request).await?.into_inner();
         Ok(response)
     }
@@ -776,9 +777,10 @@ impl GatewayClient {
     pub async fn query_consensus_states(
         &self,
         request: QueryConsensusStatesRequest,
+        at: Height,
     ) -> Result<QueryConsensusStatesResponse, Error> {
         let mut client = ClientQueryClient::new(self.proof_channel.clone());
-        let request = tonic::Request::new(request);
+        let request = Self::request_with_query_height(request, Some(at))?;
         let response = client.consensus_states(request).await?.into_inner();
         Ok(response)
     }

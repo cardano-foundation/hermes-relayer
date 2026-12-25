@@ -78,6 +78,9 @@ fn operation(sequence: u64, event_height: u64, ack: bool, delay: Duration) -> Op
 struct State {
     retained: BTreeMap<Height, u64>,
     missing: BTreeSet<(u64, u64)>,
+    ack_queries: Vec<Vec<Sequence>>,
+    channel_queries: usize,
+    fail_acks: bool,
     unavailable_proofs: bool,
     wrong_leaf: bool,
     discovery_fails: bool,
@@ -99,6 +102,9 @@ impl Default for State {
         Self {
             retained: BTreeMap::from([(height(5), 90)]),
             missing: BTreeSet::new(),
+            ack_queries: vec![],
+            channel_queries: 0,
+            fail_acks: false,
             unavailable_proofs: false,
             wrong_leaf: false,
             discovery_fails: false,
@@ -194,13 +200,64 @@ fn runtime(
                         .send(result.ok_or_else(|| Error::query("missing root".into())))
                         .unwrap();
                 }
+                ChainRequest::QueryChannel { reply_to, .. } => {
+                    state.channel_queries += 1;
+                    use ibc_relayer_types::core::ics04_channel::channel::{
+                        Counterparty, UpgradeState,
+                    };
+                    reply_to
+                        .send(Ok((
+                            ChannelEnd::new(
+                                ChannelState::Open(UpgradeState::NotUpgrading),
+                                Ordering::Unordered,
+                                Counterparty::new(
+                                    PortId::transfer(),
+                                    Some(ChannelId::new(if source { 7 } else { 0 })),
+                                ),
+                                vec![ConnectionId::new(0)],
+                                "ics20-1".parse().unwrap(),
+                                1.into(),
+                            ),
+                            None,
+                        )))
+                        .unwrap();
+                }
+                ChainRequest::BuildPacketProofs {
+                    height,
+                    sequence,
+                    reply_to,
+                    ..
+                } => {
+                    state.queries.push((height, sequence));
+                    reply_to
+                        .send(Ok(Proofs::new(
+                            CommitmentProofBytes::try_from(MerkleProof {
+                                proofs: vec![Default::default()],
+                            })
+                            .unwrap(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            height.increment(),
+                        )
+                        .unwrap()))
+                        .unwrap();
+                }
                 ChainRequest::QueryUnreceivedPackets { request, reply_to } => {
                     reply_to
                         .send(Ok(request.packet_commitment_sequences))
                         .unwrap();
                 }
                 ChainRequest::QueryUnreceivedAcknowledgement { request, reply_to } => {
-                    reply_to.send(Ok(request.packet_ack_sequences)).unwrap();
+                    state.ack_queries.push(request.packet_ack_sequences.clone());
+                    reply_to
+                        .send(if state.fail_acks {
+                            Err(Error::query("unavailable".into()))
+                        } else {
+                            Ok(request.packet_ack_sequences)
+                        })
+                        .unwrap();
                 }
                 ChainRequest::QueryPacketCommitment {
                     request,
@@ -637,9 +694,13 @@ fn acknowledgement_entries_are_packed_after_reproving_to_a_common_height() {
     fixture.path.reuse_cardano_proof_heights(&mut ready);
     let packed = fixture.path.pack_cardano_acknowledgements(ready);
     assert_eq!(packed.len(), 2);
-    assert_eq!(packed[0].batch.len(), 3);
-    assert_eq!(packed[1].batch.len(), 1);
-    assert!(packed[0].batch.iter().all(|transit| matches!(
+    assert_eq!(packed[0].batch.len(), 1);
+    assert!(matches!(
+        packed[0].batch[0].event_with_height.event,
+        IbcEvent::SendPacket(_)
+    ));
+    assert_eq!(packed[1].batch.len(), 3);
+    assert!(packed[1].batch.iter().all(|transit| matches!(
         transit.event_with_height.event,
         IbcEvent::WriteAcknowledgement(_)
     )));
@@ -754,4 +815,349 @@ fn packet_commitments_include_both_timeout_height_components() {
         hex::encode(packet_commitment(&bounded)),
         "fdab2eec51c0ba0fff1d7d3d96b1974bb35d6e94090564d9a2a0eec59c83c78c"
     );
+}
+
+#[test]
+fn recovery_reuses_an_accepted_root_before_the_scan_with_fresh_proofs() {
+    for preserve in [false, true] {
+        let mut fixture = Fixture::new();
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.source_height = 2117;
+            state.retained.insert(height(1669), 95);
+        }
+        let events = (31..=40)
+            .map(|n| {
+                operation(n, 1653, false, Duration::ZERO)
+                    .batch
+                    .remove(0)
+                    .event_with_height
+            })
+            .collect();
+        let tracked = TrackedEvents::cleared(
+            events,
+            TrackingId::new_packet_clearing(),
+            height(2079),
+            preserve,
+        );
+        fixture.path.events_to_operational_data(tracked).unwrap();
+        fixture.path.execute_schedule().unwrap();
+        {
+            let state = fixture.state.lock().unwrap();
+            assert_eq!(state.updates.len(), usize::from(!preserve));
+            let proof = if preserve { 1669 } else { 2117 };
+            assert_eq!(state.packets.len(), 1);
+            assert_eq!(state.packets[0].len(), 10);
+            for (i, msg) in state.packets[0].iter().enumerate() {
+                let receive =
+                    ibc_proto::ibc::core::channel::v1::MsgRecvPacket::decode(msg.value.as_slice())
+                        .unwrap();
+                assert_eq!(receive.proof_height, Some(height(proof).into()));
+                assert_eq!(state.queries[i], (height(2079), (31 + i as u64).into()));
+                assert_eq!(
+                    state.queries[10 + i],
+                    (height(proof - 1), (31 + i as u64).into())
+                );
+            }
+        }
+        fixture.finish();
+    }
+}
+
+#[test]
+fn later_packets_do_not_block_reuse_of_a_retained_root() {
+    let fixture = Fixture::new();
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .retained
+        .insert(height(25), 95);
+    let mut op = operation(1, 10, false, Duration::ZERO);
+    op.proofs_height = height(36);
+    op.batch
+        .extend(operation(2, 28, false, Duration::ZERO).batch);
+    let mut ready = VecDeque::from([op]);
+    fixture.path.reuse_cardano_proof_heights(&mut ready);
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[0].proofs_height, height(24));
+    assert_eq!(ready[1].proofs_height, height(39));
+    assert_eq!(
+        fixture.state.lock().unwrap().queries,
+        vec![(height(24), 1.into()), (height(39), 2.into())]
+    );
+    fixture.finish();
+}
+
+#[test]
+fn acknowledgement_checks_are_bounded_per_snapshot_and_errors_are_retried() {
+    let fixture = Fixture::new();
+    let events: Vec<_> = (1..=65)
+        .map(|n| {
+            operation(n, 8, true, Duration::ZERO)
+                .batch
+                .remove(0)
+                .event_with_height
+        })
+        .collect();
+    let check = || fixture.path.packet_checks(events.iter(), Some(height(100)));
+    let first = check().unwrap();
+    assert_eq!(first.acknowledgements.unwrap().len(), 65);
+    {
+        let mut state = fixture.state.lock().unwrap();
+        assert_eq!(state.channel_queries, 1);
+        assert_eq!(
+            state.ack_queries.iter().map(Vec::len).collect_vec(),
+            vec![50, 15]
+        );
+        state.fail_acks = true;
+    }
+    assert!(check().is_err());
+    fixture.state.lock().unwrap().fail_acks = false;
+    assert_eq!(check().unwrap().acknowledgements.unwrap().len(), 65);
+    assert_eq!(fixture.state.lock().unwrap().ack_queries.len(), 5);
+    fixture.finish();
+}
+
+#[test]
+fn discovery_queues_live_and_recovered_events_while_the_executor_waits() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    fixture.state.lock().unwrap().pause_header = Some((started_tx, release_rx));
+    executor
+        .dst_operational_data
+        .push_back(operation(1, 8, false, Duration::ZERO));
+    let waiting = thread::spawn(move || {
+        executor.execute_schedule().unwrap();
+        executor
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for n in [2, 2, 3] {
+        fixture
+            .path
+            .events_to_operational_data(operation(n, 10, false, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    assert_eq!(rx.len(), 3);
+    assert!(!fixture.path.has_pending_work());
+    assert!(fixture.state.lock().unwrap().packets.is_empty());
+    release_tx.send(()).unwrap();
+    let mut executor = waiting.join().unwrap();
+    executor
+        .collect_cardano_events(&rx, &mut VecDeque::new())
+        .unwrap();
+    executor.execute_schedule().unwrap();
+    assert!(rx.is_empty());
+    assert_eq!(fixture.state.lock().unwrap().packets.len(), 3);
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn a_newer_pending_update_defers_only_the_uncovered_packets() {
+    let fixture = Fixture::new();
+    let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    fixture.state.lock().unwrap().pause_header = Some((started_tx, release_rx));
+    let client = fixture.path.restore_dst_client();
+    let updater = thread::spawn(move || client.wait_and_build_update_client_for_proof(height(35)));
+    assert_eq!(
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        height(35)
+    );
+    let older = operation(2, 4, true, Duration::ZERO);
+    let stale = operation(1, 20, false, Duration::ZERO);
+    assert!(!fixture.path.newer_update_pending(&older));
+    assert!(fixture.path.newer_update_pending(&stale));
+    assert!(!fixture
+        .path
+        .newer_update_pending(&operation(3, 38, false, Duration::ZERO)));
+    let mut ready = VecDeque::from([stale, older]);
+    fixture.path.reuse_cardano_proof_heights(&mut ready);
+    assert_eq!(ready[0].proofs_height, height(4));
+    assert_eq!(ready[1].proofs_height, height(34));
+    assert!(fixture.state.lock().unwrap().packets.is_empty());
+    release_tx.send(()).unwrap();
+    updater.join().unwrap().unwrap();
+    fixture
+        .path
+        .execute_schedule_for_target_chain(ready.into_iter(), OperationalDataTarget::Destination)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    assert_eq!(fixture.state.lock().unwrap().updates, vec![height(35)]);
+    assert_eq!(fixture.state.lock().unwrap().packets.len(), 2);
+    fixture.finish();
+}
+
+#[test]
+fn a_busy_path_can_start_the_next_root_without_submitting_a_packet() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    fixture.state.lock().unwrap().pause_header = Some((started_tx, release_rx));
+    let client = fixture.path.restore_dst_client();
+    let first = thread::spawn(move || client.wait_and_build_update_client_for_proof(height(15)));
+    assert_eq!(
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        height(15)
+    );
+    let (next_tx, next_rx) = crossbeam_channel::bounded(1);
+    let (finish_tx, finish_rx) = crossbeam_channel::bounded(1);
+    fixture.state.lock().unwrap().pause_header = Some((next_tx, finish_rx));
+    let item = operation(2, 20, false, Duration::ZERO);
+    fixture
+        .path
+        .update_schedule(EventBatch {
+            chain_id: fixture.path.src_chain().id(),
+            height: height(20),
+            tracking_id: item.tracking_id,
+            events: item.into_events().events,
+        })
+        .unwrap();
+    assert_eq!(
+        next_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        height(40)
+    );
+    assert_eq!(rx.len(), 1);
+    assert!(fixture.state.lock().unwrap().packets.is_empty());
+    release_tx.send(()).unwrap();
+    first.join().unwrap().unwrap();
+    finish_tx.send(()).unwrap();
+    executor
+        .collect_cardano_events(&rx, &mut VecDeque::new())
+        .unwrap();
+    executor.execute_schedule().unwrap();
+    assert_eq!(
+        fixture.state.lock().unwrap().updates,
+        vec![height(15), height(40)]
+    );
+    assert_eq!(fixture.state.lock().unwrap().packets.len(), 1);
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn an_invalid_or_already_covered_hint_does_not_spend_an_update() {
+    let mut fixture = Fixture::new();
+    for (event_height, ack, wrong_leaf) in [(4, false, false), (18, true, false), (19, false, true)]
+    {
+        fixture.state.lock().unwrap().wrong_leaf = wrong_leaf;
+        fixture
+            .path
+            .prepare_receive_root(
+                operation(1, event_height, ack, Duration::ZERO)
+                    .batch
+                    .remove(0)
+                    .event_with_height,
+            )
+            .unwrap();
+    }
+    assert!(fixture.state.lock().unwrap().updates.is_empty());
+    fixture.finish();
+}
+
+#[test]
+fn acknowledgement_query_failure_keeps_the_batch_for_retry() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let mut op = operation(1, 8, true, Duration::ZERO);
+    op.batch.extend(operation(2, 8, true, Duration::ZERO).batch);
+    fixture
+        .path
+        .events_to_operational_data(op.into_events())
+        .unwrap();
+    let mut retry = VecDeque::new();
+    fixture.state.lock().unwrap().fail_acks = true;
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert_eq!(retry.len(), 1);
+    assert!(!executor.has_pending_work());
+    fixture.state.lock().unwrap().fail_acks = false;
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert!(retry.is_empty());
+    executor.execute_schedule().unwrap();
+    assert_eq!(fixture.state.lock().unwrap().packets[0].len(), 2);
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn newer_send_can_supersede_a_hint_without_losing_packets() {
+    let (packets, pending) = crossbeam_channel::unbounded();
+    let (next_receive, hints) = crossbeam_channel::bounded(1);
+    let discovery = CardanoDiscovery {
+        packets,
+        next_receive,
+        queued: hints.clone(),
+    };
+    for (id, h) in [(1, 1625), (2, 1725), (3, 1650)] {
+        let batch = operation(id, h, false, Duration::ZERO).into_events();
+        discovery.suggest_root(batch.events()[0].clone());
+        discovery.packets.send(batch).unwrap();
+    }
+    assert_eq!(hints.try_recv().unwrap().height, height(1725));
+    assert!(hints.is_empty());
+    assert_eq!(pending.try_iter().count(), 3);
+}
+
+#[test]
+fn queued_groups_share_initial_checks_and_preserve_individual_proof_heights() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let mut retry = VecDeque::new();
+    for (seq, h, ack) in [(1, 8, true), (1, 10, false), (2, 11, true), (2, 11, true)] {
+        fixture
+            .path
+            .events_to_operational_data(operation(seq, h, ack, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert!(retry.is_empty());
+    assert_eq!(executor.dst_operational_data.len(), 3);
+    {
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(
+            state.ack_queries,
+            vec![vec![Sequence::from(1), Sequence::from(2)]]
+        );
+        assert_eq!(
+            state.queries,
+            vec![
+                (height(8), 1.into()),
+                (height(10), 1.into()),
+                (height(11), 2.into())
+            ]
+        );
+    }
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn failed_shared_acknowledgement_query_still_prepares_the_receive() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let mut retry = VecDeque::new();
+    for (seq, ack) in [(1, true), (2, false)] {
+        fixture
+            .path
+            .events_to_operational_data(operation(seq, 10, ack, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    fixture.state.lock().unwrap().fail_acks = true;
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(executor.dst_operational_data.len(), 1);
+    assert_eq!(
+        fixture.state.lock().unwrap().queries,
+        vec![(height(10), 2.into())]
+    );
+    fixture.state.lock().unwrap().fail_acks = false;
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert!(retry.is_empty());
+    assert_eq!(executor.dst_operational_data.len(), 2);
+    drop(executor);
+    fixture.finish();
 }

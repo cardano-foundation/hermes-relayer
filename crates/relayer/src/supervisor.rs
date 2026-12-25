@@ -614,7 +614,7 @@ fn collect_event<F>(
     }
 }
 
-// A Cardano send can arrive before the live HostState is accepted for proofs.
+// A Cardano send or acknowledgement can arrive before the live root is accepted.
 // Rediscovering the counterparty then can lose the event before it reaches the
 // worker. The worker rechecks both channel ends at accepted heights before relay.
 fn active_packet_route<'a>(
@@ -642,6 +642,21 @@ pub fn collect_events(
     let mut collected =
         CollectedEvents::new(batch.height, batch.chain_id.clone(), batch.tracking_id);
 
+    let active_route = |port: &PortId, channel: &ChannelId| {
+        if !matches!(
+            config.find_chain(&batch.chain_id),
+            Some(ChainConfig::Cardano(_))
+        ) {
+            return None;
+        }
+        let active = workers.handles().filter(|worker| !worker.is_stopped());
+        active_packet_route(
+            active.map(|worker| worker.object()),
+            &batch.chain_id,
+            port,
+            channel,
+        )
+    };
     let mode = config.mode;
 
     for event_with_height in &batch.events {
@@ -768,19 +783,10 @@ pub fn collect_events(
                     event_with_height.clone(),
                     mode.packets.enabled,
                     || {
-                        if matches!(
-                            config.find_chain(&batch.chain_id),
-                            Some(ChainConfig::Cardano(_))
-                        ) {
-                            let active = workers.handles().filter(|worker| !worker.is_stopped());
-                            if let Some(route) = active_packet_route(
-                                active.map(|worker| worker.object()),
-                                &batch.chain_id,
-                                &packet.packet.source_port,
-                                &packet.packet.source_channel,
-                            ) {
-                                return Some(route);
-                            }
+                        if let Some(route) =
+                            active_route(&packet.packet.source_port, &packet.packet.source_channel)
+                        {
+                            return Some(route);
                         }
                         Object::for_send_packet(packet, src_chain)
                             .inspect_err(|error| {
@@ -804,7 +810,20 @@ pub fn collect_events(
                     &mut collected,
                     event_with_height.clone(),
                     mode.packets.enabled,
-                    || Object::for_write_ack(packet, src_chain).ok(),
+                    || {
+                        // Acknowledgements originate at the receiving end of the packet.
+                        if let Some(route) = active_route(
+                            &packet.packet.destination_port,
+                            &packet.packet.destination_channel,
+                        ) {
+                            info!(sequence = %packet.packet.sequence, "Reusing active Cardano acknowledgement route");
+                            return Some(route);
+                        }
+                        Object::for_write_ack(packet, src_chain).inspect_err(|error| {
+                            warn!(%error, height = %batch.height, sequence = %packet.packet.sequence,
+                                "failed to discover packet route for acknowledgement");
+                        }).ok()
+                    },
                 );
             }
             IbcEvent::CloseInitChannel(ref packet) => {

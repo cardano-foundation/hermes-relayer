@@ -7,7 +7,87 @@ use sha2::{Digest, Sha256};
 
 use crate::chain::requests::QueryPacketAcknowledgementRequest;
 
+// These reads are common to all candidates within one preparation pass.
+// Nothing is carried over to the next pass or trusted at submission time.
+struct ProofSnapshot {
+    destination: ChainStatus,
+    signer: Signer,
+    checks: PacketChecks,
+    cardano_source: bool,
+}
+
 impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
+    /// Start the next receive's confirmation window while the previous batch
+    /// is busy. The hint never supplies the proof or bypasses packet checks.
+    pub(super) fn prepare_receive_root(
+        &mut self,
+        event: IbcEventWithHeight,
+    ) -> Result<(), LinkError> {
+        let IbcEvent::SendPacket(ref send) = event.event else {
+            return Ok(());
+        };
+        self.refresh_channel_route()?;
+        if !self.preserve_packet_origin() || !self.channel.connection_delay.is_zero() {
+            return Ok(());
+        }
+        let client = self.restore_dst_client();
+        let (state, _) = client.validated_client_state().map_err(LinkError::client)?;
+        if state.latest_height().revision_number() != event.height.revision_number()
+            || state.latest_height() > event.height
+        {
+            return Ok(());
+        }
+        let destination = self
+            .dst_chain()
+            .query_application_status()
+            .map_err(|e| LinkError::query(self.dst_chain().id(), e))?;
+        if send
+            .packet
+            .timed_out(&destination.timestamp, destination.height)
+            || !check_ics20_fields_size(
+                &send.packet.data,
+                self.max_memo_size,
+                self.max_receiver_size,
+            )
+            || self.channel_closed(QueryHeight::Specific(destination.height))?
+            || self
+                .query_unreceived(vec![send.packet.sequence])?
+                .is_empty()
+        {
+            return Ok(());
+        }
+        let tip = self.src_latest_height()?;
+        if tip < event.height || tip.revision_number() != event.height.revision_number() {
+            return Ok(());
+        }
+        let header = tip.max(event.height.increment());
+        let (leaf, _) = self
+            .src_chain()
+            .query_packet_commitment(
+                QueryPacketCommitmentRequest {
+                    port_id: self.src_port_id().clone(),
+                    channel_id: self.src_channel_id().clone(),
+                    sequence: send.packet.sequence,
+                    height: QueryHeight::Specific(tip),
+                },
+                IncludeProof::No,
+            )
+            .map_err(LinkError::relayer)?;
+        if leaf != packet_commitment(&send.packet)
+            || client
+                .in_flight_update_heights()
+                .iter()
+                .any(|h| *h > event.height)
+        {
+            return Ok(());
+        }
+        info!(%header, "preparing Cardano client update for a queued receive");
+        client
+            .wait_and_build_update_client_for_proof(header)
+            .map_err(LinkError::client)?;
+        Ok(())
+    }
+
     /// Retry preparation once, before submitting any packet messages. The
     /// replacement still goes through the normal client and epoch checks.
     pub(super) fn prepare_with_cardano_proof_retry<T>(
@@ -80,6 +160,13 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             .dst_chain()
             .query_application_status()
             .map_err(|e| LinkError::query(self.dst_chain().id(), e))?;
+        let snapshot = ProofSnapshot {
+            destination,
+            signer: self.dst_signer()?,
+            checks: self
+                .packet_checks(operation.batch.iter().map(|m| &m.event_with_height), None)?,
+            cardano_source: !cosmos_source,
+        };
         for header in retained {
             let height = if cosmos_source {
                 let Ok(query) = header.decrement() else {
@@ -89,7 +176,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             } else {
                 header
             };
-            match self.reprove_cardano_operation(operation, height, &destination) {
+            match self.reprove_cardano_operation(operation, height, &snapshot) {
                 Ok(Some(rebuilt)) => {
                     info!(from = %operation.proofs_height, to = %height,
                         "rebuilt Cardano packet proofs at a retained height");
@@ -115,7 +202,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         let Some(minimum) = operations
             .iter()
             .filter(|operation| eligible(operation))
-            .filter_map(required_query_height)
+            .flat_map(|op| op.batch.iter().map(|msg| msg.event_with_height.height))
             .min()
         else {
             return;
@@ -142,6 +229,53 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             // existing frozen/expired-client and update checks.
             return;
         };
+        // A later send in the same scan must not force earlier unordered
+        // packets to wait for another client update. Keep the original proof
+        // snapshot on both halves until we have verified replacement leaves.
+        if self.unordered_channel() {
+            if let Some(header) = retained.iter().max() {
+                let mut split = VecDeque::new();
+                for mut op in operations.drain(..) {
+                    if eligible(&op) && !op.conn_delay_needed() {
+                        let (covered, newer): (Vec<_>, Vec<_>) = op
+                            .batch
+                            .into_iter()
+                            .partition(|msg| msg.event_with_height.height < *header);
+                        op.batch = covered;
+                        if !op.batch.is_empty() {
+                            split.push_back(op.clone());
+                        }
+                        op.batch = newer;
+                    }
+                    if !op.batch.is_empty() {
+                        split.push_back(op);
+                    }
+                }
+                *operations = split;
+            }
+        }
+        let unordered_packets = self.unordered_channel()
+            && operations
+                .iter()
+                .all(|op| eligible(op) && !op.conn_delay_needed());
+        let Ok(checks) = self.packet_checks(
+            operations
+                .iter()
+                .filter(|op| eligible(op))
+                .flat_map(|op| op.batch.iter().map(|m| &m.event_with_height)),
+            None,
+        ) else {
+            return;
+        };
+        let Ok(signer) = self.dst_signer() else {
+            return;
+        };
+        let snapshot = ProofSnapshot {
+            destination,
+            signer,
+            checks,
+            cardano_source: false,
+        };
         let mut candidates: Vec<_> = retained.into_iter().map(|height| (height, true)).collect();
         candidates.extend(
             client
@@ -153,6 +287,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         candidates.push((source.height, false));
 
         let mut selected = vec![false; operations.len()];
+        let mut accepted = BTreeSet::new();
         for (header_height, retained) in candidates {
             let Ok(query_height) = header_height.decrement() else {
                 continue;
@@ -170,12 +305,15 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 {
                     continue;
                 }
-                match self.reprove_cardano_operation(operation, query_height, &destination) {
+                match self.reprove_cardano_operation(operation, query_height, &snapshot) {
                     Ok(Some(rebuilt)) => {
                         debug!(from = %operation.proofs_height, to = %query_height,
                             retained, "reusing Cardano packet proof height");
                         *operation = rebuilt;
                         selected[index] = true;
+                        if retained {
+                            accepted.insert(query_height);
+                        }
                     }
                     Ok(None) => {}
                     Err(error) => debug!(%error, %query_height,
@@ -183,20 +321,42 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 }
             }
         }
+        if unordered_packets && !accepted.is_empty() {
+            operations
+                .make_contiguous()
+                .sort_by_key(|op| !accepted.contains(&op.proofs_height));
+        }
+    }
+
+    /// Another channel may have started a higher update while we were
+    /// fetching proofs. Let the next pass rebuild against that root. A lock
+    /// only signals work in progress and cannot authorize packet submission.
+    pub(super) fn newer_update_pending(&self, operation: &OperationalData) -> bool {
+        if !self.unordered_channel() || !eligible(operation) || operation.conn_delay_needed() {
+            return false;
+        }
+        let client = self.restore_dst_client();
+        let target = operation.proofs_height.increment();
+        client
+            .in_flight_update_heights()
+            .into_iter()
+            .any(|h| h.revision_number() == target.revision_number() && h > target)
+            && client
+                .retained_proof_heights(target, target)
+                .is_ok_and(|v| v.is_empty())
     }
 
     fn reprove_cardano_operation(
         &self,
         operation: &OperationalData,
         query_height: Height,
-        destination: &ChainStatus,
+        snapshot: &ProofSnapshot,
     ) -> Result<Option<OperationalData>, LinkError> {
         let mut rebuilt = operation.clone();
         rebuilt.proofs_height = query_height;
-        let cardano_source = matches!(
-            self.src_chain().config().map_err(LinkError::relayer)?,
-            ChainConfig::Cardano(_)
-        );
+        let cardano_source = snapshot.cardano_source;
+        let destination = &snapshot.destination;
+        let checks = &snapshot.checks;
         // For a Cardano source, recovery runs before the delay is scheduled.
         // For a Cardano destination, the replacement delay must already have elapsed.
         if !cardano_source
@@ -208,8 +368,11 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         }
 
         rebuilt.batch.clear();
-        let pending =
-            self.cardano_unreceived(operation.batch.iter().map(|msg| &msg.event_with_height))?;
+        let header = if cardano_source {
+            query_height
+        } else {
+            query_height.increment()
+        };
 
         for transit in &operation.batch {
             let (value, proof, expected) = match &transit.event_with_height.event {
@@ -220,7 +383,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     {
                         return Ok(None);
                     }
-                    if self.send_packet_event_handled(event, pending.as_ref())? {
+                    if self.send_packet_event_handled(event, checks.receives.as_ref())? {
                         if !cardano_source && self.unordered_channel() {
                             continue;
                         }
@@ -241,7 +404,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     (value, proof, packet_commitment(&event.packet))
                 }
                 IbcEvent::WriteAcknowledgement(event) => {
-                    if self.write_ack_event_handled(event)? {
+                    if self.write_ack_event_handled(event, checks)? {
                         if !cardano_source && self.unordered_channel() {
                             continue;
                         }
@@ -283,10 +446,10 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 None,
                 None,
                 None,
-                rebuilt.client_update_height(self)?,
+                header,
             )
             .map_err(|error| LinkError::relayer(crate::error::Error::malformed_proof(error)))?;
-            let signer = self.dst_signer()?;
+            let signer = snapshot.signer.clone();
             let msg = match &transit.event_with_height.event {
                 IbcEvent::SendPacket(event) => {
                     MsgRecvPacket::new(event.packet.clone(), proofs, signer).to_any()
@@ -331,6 +494,21 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 }
             }
             packed.push_back(operation);
+        }
+        // A large acknowledgement batch can occupy the sole writer for many
+        // blocks. Within this snapshot serve receives sharing its proof first.
+        if self.channel.connection_delay.is_zero() {
+            for group in packed
+                .make_contiguous()
+                .chunk_by_mut(|a, b| a.proofs_height == b.proofs_height)
+            {
+                if group
+                    .iter()
+                    .all(|op| eligible(op) && !op.conn_delay_needed())
+                {
+                    group.sort_by_key(successful_acknowledgements);
+                }
+            }
         }
         packed
     }

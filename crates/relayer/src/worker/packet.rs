@@ -138,6 +138,24 @@ pub fn spawn_packet_worker<ChainA: ChainHandle, ChainB: ChainHandle>(
         )
     };
 
+    let discovery = span.in_scope(|| link.lock().unwrap().a_to_b.separate_cardano_discovery());
+    match discovery {
+        Ok(Some((a_to_b, rx))) => {
+            let mut executor = Link { a_to_b };
+            let mut retry = VecDeque::new();
+            return spawn_background_task(span, Some(Duration::from_millis(200)), move || {
+                executor
+                    .a_to_b
+                    .collect_cardano_events(&rx, &mut retry)
+                    .map_err(handle_link_error_in_task)?;
+                handle_execute_schedule(&mut executor, &path, resubmit)?;
+                Ok(Next::Continue)
+            });
+        }
+        Err(error) => warn!(%error, "Using the shared packet worker after discovery setup failed"),
+        Ok(None) => {}
+    }
+
     spawn_background_task(span, Some(Duration::from_millis(1000)), move || {
         handle_execute_schedule(&mut link.lock().unwrap(), &path, resubmit)?;
         Ok(Next::Continue)
