@@ -1320,3 +1320,36 @@ fn a_new_ack_does_not_wait_for_a_second_group_of_receives() {
     ));
     assert_eq!(queue.front().unwrap().batch.len(), 4);
 }
+
+#[test]
+fn an_independent_queue_keeps_the_channel_alive_until_the_last_reply() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    assert!(!fixture.path.cardano_executor_active());
+    fixture
+        .path
+        .events_to_operational_data(operation(1, 8, true, Duration::ZERO).into_events())
+        .unwrap();
+    assert!(fixture.path.cardano_executor_active());
+    executor
+        .collect_cardano_events(&rx, &mut VecDeque::new())
+        .unwrap();
+    assert!(rx.is_empty());
+    executor.finish_cardano_pass(false);
+    assert!(fixture.path.cardano_executor_active());
+    executor.dispatch_cardano_packet().unwrap();
+    assert!(executor.dst_operational_data.is_empty());
+    executor.finish_cardano_pass(false);
+    assert!(fixture.path.cardano_executor_active());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while executor.cardano_submission_busy().unwrap() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    executor.finish_cardano_pass(true);
+    assert!(fixture.path.cardano_executor_active());
+    executor.finish_cardano_pass(false);
+    assert!(!fixture.path.cardano_executor_active());
+    drop(executor);
+    fixture.finish();
+}

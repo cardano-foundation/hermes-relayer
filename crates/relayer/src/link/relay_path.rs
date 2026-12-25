@@ -2,6 +2,8 @@ use alloc::collections::BTreeMap as HashMap;
 use alloc::collections::{BTreeSet, VecDeque};
 use ibc_relayer_types::core::ics04_channel::packet::Sequence;
 use std::ops::Sub;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ibc_proto::google::protobuf::Any;
@@ -217,6 +219,7 @@ pub struct RelayPath<ChainA: ChainHandle, ChainB: ChainHandle> {
     receive_streak: usize,
     prepared_packets: bool,
     discovery: Option<CardanoDiscovery>,
+    cardano_activity: Option<Arc<AtomicBool>>,
     independent_source_submission: bool,
 
     // Stores pending (i.e., unconfirmed) operational data.
@@ -281,6 +284,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             receive_streak: 0,
             prepared_packets: false,
             discovery: None,
+            cardano_activity: None,
             independent_source_submission,
             channel,
             refresh_cardano_route,
@@ -848,7 +852,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         if !self.preserve_packet_origin() || !self.channel.connection_delay.is_zero() {
             return Ok(None);
         }
-        let executor = self.new_worker_path()?;
+        let mut executor = self.new_worker_path()?;
         let mut updater = self.new_worker_path()?;
         let (next_receive, hints) = crossbeam_channel::bounded(1);
         let queued = hints.clone();
@@ -862,12 +866,36 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             }
         }).map_err(|e| LinkError::channel_route(e.to_string()))?;
         let (packets, rx) = crossbeam_channel::unbounded();
+        let active = Arc::new(AtomicBool::new(false));
+        executor.cardano_activity = Some(active.clone());
+        self.cardano_activity = Some(active);
         self.discovery = Some(CardanoDiscovery {
             packets,
             next_receive,
             queued,
         });
         Ok(Some((executor, rx)))
+    }
+
+    // Command workers see new blocks but not the independent executor's queue.
+    // A long confirmation wait must not cause them to tear down a live path.
+    pub(crate) fn cardano_executor_active(&self) -> bool {
+        self.discovery
+            .as_ref()
+            .is_some_and(|d| !d.packets.is_empty())
+            || self
+                .cardano_activity
+                .as_ref()
+                .is_some_and(|active| active.load(AtomicOrdering::Acquire))
+    }
+
+    pub(crate) fn finish_cardano_pass(&self, retry_pending: bool) {
+        if let Some(active) = &self.cardano_activity {
+            active.store(
+                retry_pending || self.destination_submission.is_some() || self.has_pending_work(),
+                AtomicOrdering::Release,
+            );
+        }
     }
 
     fn new_worker_path(&self) -> Result<Self, LinkError> {
@@ -893,6 +921,11 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     ) -> Result<(), LinkError> {
         if retry.is_empty() && rx.is_empty() {
             return Ok(());
+        }
+        // Publish before draining the receiver so the command workers can
+        // observe the handoff even while proof construction is blocked.
+        if let Some(active) = &self.cardano_activity {
+            active.store(true, AtomicOrdering::Release);
         }
         self.refresh_channel_route()?;
         let key = |event: &IbcEvent| match event {

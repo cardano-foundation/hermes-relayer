@@ -155,6 +155,7 @@ pub fn spawn_packet_worker<ChainA: ChainHandle, ChainB: ChainHandle>(
                 {
                     handle_schedule(&mut executor, &path, resubmit, true)?;
                 }
+                executor.a_to_b.finish_cardano_pass(!retry.is_empty());
                 Ok(Next::Continue)
             });
         }
@@ -269,6 +270,10 @@ pub fn spawn_packet_cmd_worker<ChainA: ChainHandle, ChainB: ChainHandle>(
             }
 
             if idle_worker_timer > packet_cmd_worker_idle_timeout {
+                if link.lock().unwrap().a_to_b.cardano_executor_active() {
+                    idle_worker_timer = 0;
+                    return Ok(Next::Continue);
+                }
                 warn!("packet worker has been idle for more than {packet_cmd_worker_idle_timeout} blocks, aborting");
 
                 return Ok(Next::Abort);
@@ -433,6 +438,10 @@ pub fn spawn_clear_cmd_worker<ChainA: ChainHandle, ChainB: ChainHandle>(
             }
 
             if idle_worker_timer > clear_cmd_worker_idle_timeout {
+                if link.lock().unwrap().a_to_b.cardano_executor_active() {
+                    idle_worker_timer = 0;
+                    return Ok(Next::Continue);
+                }
                 warn!("clear worker has been idle for more than {clear_cmd_worker_idle_timeout} blocks, aborting");
 
                 return Ok(Next::Abort);
