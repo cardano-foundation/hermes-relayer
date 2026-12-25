@@ -575,7 +575,7 @@ fn fresh_receives_progress_while_a_cardano_refund_is_pending_or_failed() {
         Duration::ZERO,
     );
     let (sender, reply) = crossbeam_channel::bounded(1);
-    fixture.path.source_submission = Some(SourceSubmission {
+    fixture.path.source_submission = Some(PacketSubmission {
         operation: refund,
         reply,
     });
@@ -743,7 +743,7 @@ fn in_flight_refunds_and_confirmations_keep_the_schedule_active() {
         Duration::ZERO,
     );
     let (_sender, reply) = crossbeam_channel::bounded(1);
-    fixture.path.source_submission = Some(SourceSubmission {
+    fixture.path.source_submission = Some(PacketSubmission {
         operation: refund.clone(),
         reply,
     });
@@ -782,7 +782,7 @@ fn waiting_for_a_refund_polls_completion_without_competing_route_queries() {
     };
     let mut link = crate::link::Link { a_to_b: path };
     let (sender, reply) = crossbeam_channel::bounded(1);
-    link.a_to_b.source_submission = Some(SourceSubmission {
+    link.a_to_b.source_submission = Some(PacketSubmission {
         operation: OperationalData::new(
             height(33),
             OperationalDataTarget::Source,
@@ -813,7 +813,7 @@ fn waiting_for_a_refund_polls_completion_without_competing_route_queries() {
     assert_eq!(replies.lock().unwrap().channel_queries, 0);
     // Destination work still needs route authentication even during a refund.
     let (_sender, reply) = crossbeam_channel::bounded(1);
-    link.a_to_b.source_submission = Some(SourceSubmission {
+    link.a_to_b.source_submission = Some(PacketSubmission {
         operation: OperationalData::new(
             height(33),
             OperationalDataTarget::Source,

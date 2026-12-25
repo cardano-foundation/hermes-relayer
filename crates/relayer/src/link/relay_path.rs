@@ -164,7 +164,7 @@ struct PacketSnapshot {
     checks: PacketChecks,
 }
 
-struct SourceSubmission {
+struct PacketSubmission {
     operation: OperationalData,
     reply: crossbeam_channel::Receiver<Result<AsyncReply, LinkError>>,
 }
@@ -212,7 +212,10 @@ pub struct RelayPath<ChainA: ChainHandle, ChainB: ChainHandle> {
 
     // Toggle for the transaction confirmation mechanism.
     confirm_txes: bool,
-    source_submission: Option<SourceSubmission>,
+    source_submission: Option<PacketSubmission>,
+    destination_submission: Option<PacketSubmission>,
+    receive_streak: usize,
+    prepared_packets: bool,
     discovery: Option<CardanoDiscovery>,
     independent_source_submission: bool,
 
@@ -274,6 +277,9 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             );
         Ok(Self {
             source_submission: None,
+            destination_submission: None,
+            receive_streak: 0,
+            prepared_packets: false,
             discovery: None,
             independent_source_submission,
             channel,
@@ -439,6 +445,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             ));
         }
 
+        self.prepared_packets = false;
         let previous = self.channel.clone();
         self.channel = Channel {
             ordering: source.ordering,
@@ -887,6 +894,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         if retry.is_empty() && rx.is_empty() {
             return Ok(());
         }
+        self.prepared_packets = false;
         self.refresh_channel_route()?;
         let mut seen = HashMap::new();
         let mut groups = Vec::new();
@@ -2294,6 +2302,98 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         Ok(unprocessed)
     }
 
+    // The independent packet worker can prepare new proofs during inclusion.
+    // Resolve the previous submission before refreshing the queue or signing again.
+    pub(crate) fn cardano_submission_busy(&mut self) -> Result<bool, LinkError> {
+        let Some(pending) = self.destination_submission.take() else {
+            return Ok(false);
+        };
+        match pending.reply.try_recv() {
+            Ok(Ok(reply)) => self.enqueue_pending_tx(reply, pending.operation),
+            Ok(Err(error)) => {
+                self.prepared_packets = false;
+                if error.is_retryable_preparation() || error.superseded_cardano_update().is_some() {
+                    self.dst_operational_data.push_front(pending.operation);
+                }
+                return Err(error);
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                self.destination_submission = Some(pending);
+                self.prepare_queued_packets();
+                return Ok(true);
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                return Err(LinkError::relayer(crate::error::Error::send_tx(
+                    "Cardano packet worker stopped before returning a result".into(),
+                )));
+            }
+        }
+        Ok(false)
+    }
+
+    // Proof construction can overlap inclusion. The normal refresh, client
+    // update check and transaction builder still run before each submission.
+    fn prepare_queued_packets(&mut self) {
+        if self.prepared_packets || self.dst_operational_data.is_empty() {
+            return;
+        }
+        let mut ready = self.dst_operational_data.take();
+        self.reuse_cardano_proof_heights(&mut ready);
+        self.dst_operational_data
+            .replace(self.pack_cardano_acknowledgements(ready));
+        self.prepared_packets = true;
+    }
+
+    // Only the independent worker on unordered, zero-delay channels dispatches here.
+    pub(crate) fn dispatch_cardano_packet(&mut self) -> Result<(), LinkError> {
+        if self.destination_submission.is_some() {
+            return Ok(());
+        }
+        if !self.channel.connection_delay.is_zero() || !self.preserve_packet_origin() {
+            return self.execute_schedule();
+        }
+        self.execute_queue(&self.src_operational_data, OperationalDataTarget::Source)?;
+        if self.dst_operational_data.is_empty() {
+            return Ok(());
+        }
+        let worker = self.new_worker_path()?;
+        self.prepare_queued_packets();
+        let (mut deferred, mut ready): (VecDeque<_>, VecDeque<_>) = self
+            .dst_operational_data
+            .take()
+            .into_iter()
+            .partition(|op| self.newer_update_pending(op));
+        if !deferred.is_empty() {
+            self.prepared_packets = false;
+        }
+        let next = cardano_proofs::next_packet(&mut ready, &mut self.receive_streak);
+        ready.append(&mut deferred);
+        if ready.is_empty() {
+            self.prepared_packets = false;
+        }
+        self.dst_operational_data.replace(ready);
+        let Some(operation) = next else {
+            return Ok(());
+        };
+        let (sender, reply) = crossbeam_channel::bounded(1);
+        let submitted = operation.clone();
+        let span = tracing::Span::current();
+        let result = std::thread::Builder::new()
+            .name("cardano-packet".into())
+            .spawn(move || {
+                let _guard = span.enter();
+                let _ = sender.send(
+                    worker.relay_from_operational_data::<relay_sender::AsyncSender>(submitted),
+                );
+            });
+        if let Err(error) = result {
+            self.dst_operational_data.push_front(operation);
+            return Err(LinkError::channel_route(error.to_string()));
+        }
+        self.destination_submission = Some(PacketSubmission { operation, reply });
+        Ok(())
+    }
+
     pub(crate) fn has_pending_work(&self) -> bool {
         !self.src_operational_data.is_empty()
             || !self.dst_operational_data.is_empty()
@@ -2410,7 +2510,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 });
             let _ = sender.send(result);
         });
-        self.source_submission = Some(SourceSubmission { operation, reply });
+        self.source_submission = Some(PacketSubmission { operation, reply });
         Ok(())
     }
 

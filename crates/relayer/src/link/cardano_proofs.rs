@@ -514,6 +514,54 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     }
 }
 
+// Yield between Cardano transactions. Receives use one transaction each and
+// the Gateway can pair two compatible successful acknowledgements.
+pub(super) fn next_packet(
+    ready: &mut VecDeque<OperationalData>,
+    receive_streak: &mut usize,
+) -> Option<OperationalData> {
+    const MAX_RECEIVES: usize = 4;
+    let receive = |op: &OperationalData| {
+        eligible(op)
+            && op
+                .batch
+                .iter()
+                .all(|msg| matches!(msg.event_with_height.event, IbcEvent::SendPacket(_)))
+    };
+    let prefix = ready.iter().take_while(|op| {
+        !op.conn_delay_needed() && (receive(op) || successful_acknowledgements(op))
+    });
+    let ack = prefix.clone().position(successful_acknowledgements);
+    let recv = prefix.clone().position(receive);
+    let index = if *receive_streak >= MAX_RECEIVES {
+        ack.or(recv)
+    } else {
+        recv.or(ack)
+    }
+    .unwrap_or(0);
+    let mut next = ready.remove(index)?;
+    let size = if Some(index) == recv {
+        *receive_streak = if ack.is_some() {
+            *receive_streak + 1
+        } else {
+            0
+        };
+        1
+    } else if Some(index) == ack {
+        *receive_streak = 0;
+        2
+    } else {
+        return Some(next);
+    };
+    if next.batch.len() > size {
+        let remaining = next.batch.split_off(size);
+        let mut rest = next.clone();
+        rest.batch = remaining;
+        ready.insert(index, rest);
+    }
+    Some(next)
+}
+
 pub(super) fn eligible(operation: &OperationalData) -> bool {
     operation.target == OperationalDataTarget::Destination
         && !operation.batch.is_empty()

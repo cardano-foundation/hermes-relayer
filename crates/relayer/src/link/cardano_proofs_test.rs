@@ -1161,3 +1161,76 @@ fn failed_shared_acknowledgement_query_still_prepares_the_receive() {
     drop(executor);
     fixture.finish();
 }
+
+#[test]
+fn late_receive_interrupts_packed_acks_without_starving_either_direction() {
+    let mut ack = operation(10, 8, true, Duration::ZERO);
+    for n in 11..16 {
+        ack.batch
+            .extend(operation(n, 8, true, Duration::ZERO).batch);
+    }
+    let mut ready = VecDeque::from([ack]);
+    let mut streak = 0;
+    let sequences = |op: OperationalData| {
+        op.batch
+            .into_iter()
+            .map(|m| u64::from(m.event_with_height.event.packet().unwrap().sequence))
+            .collect::<Vec<_>>()
+    };
+    let pop = |queue: &mut VecDeque<_>, streak: &mut usize| {
+        sequences(cardano_proofs::next_packet(queue, streak).unwrap())
+    };
+    assert_eq!(pop(&mut ready, &mut streak), [10, 11]);
+    let mut recv = operation(1, 8, false, Duration::ZERO);
+    for n in 2..=6 {
+        recv.batch
+            .extend(operation(n, 8, false, Duration::ZERO).batch);
+    }
+    ready.push_back(recv);
+    for n in 1..=4 {
+        assert_eq!(pop(&mut ready, &mut streak), [n]);
+    }
+    assert_eq!(pop(&mut ready, &mut streak), [12, 13]);
+    assert_eq!(pop(&mut ready, &mut streak), [5]);
+    assert_eq!(pop(&mut ready, &mut streak), [6]);
+    assert_eq!(pop(&mut ready, &mut streak), [14, 15]);
+    assert!(ready.is_empty());
+}
+
+#[test]
+fn prepares_a_new_receive_during_submission_without_starting_a_second_writer() {
+    let mut fixture = Fixture::new();
+    let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    fixture.state.lock().unwrap().pause_header = Some((started_tx, release_rx));
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    executor
+        .dst_operational_data
+        .push_back(operation(1, 8, false, Duration::ZERO));
+    executor.dispatch_cardano_packet().unwrap();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    fixture
+        .path
+        .events_to_operational_data(operation(2, 10, false, Duration::ZERO).into_events())
+        .unwrap();
+    executor
+        .collect_cardano_events(&rx, &mut VecDeque::new())
+        .unwrap();
+    assert!(executor.cardano_submission_busy().unwrap());
+    assert!(executor.prepared_packets);
+    assert_eq!(executor.dst_operational_data.len(), 1);
+    executor.dispatch_cardano_packet().unwrap();
+    assert!(fixture.state.lock().unwrap().packets.is_empty());
+    release_tx.send(()).unwrap();
+    for _ in 0..2 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while executor.cardano_submission_busy().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        executor.dispatch_cardano_packet().unwrap();
+    }
+    assert_eq!(fixture.state.lock().unwrap().packets.len(), 2);
+    drop(executor);
+    fixture.finish();
+}

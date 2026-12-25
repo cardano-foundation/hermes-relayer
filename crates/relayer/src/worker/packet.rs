@@ -148,7 +148,13 @@ pub fn spawn_packet_worker<ChainA: ChainHandle, ChainB: ChainHandle>(
                     .a_to_b
                     .collect_cardano_events(&rx, &mut retry)
                     .map_err(handle_link_error_in_task)?;
-                handle_execute_schedule(&mut executor, &path, resubmit)?;
+                if !executor
+                    .a_to_b
+                    .cardano_submission_busy()
+                    .map_err(handle_link_error_in_task)?
+                {
+                    handle_schedule(&mut executor, &path, resubmit, true)?;
+                }
                 Ok(Next::Continue)
             });
         }
@@ -699,6 +705,15 @@ pub(crate) fn handle_execute_schedule<ChainA: ChainHandle, ChainB: ChainHandle>(
     _path: &Packet,
     resubmit: Resubmit,
 ) -> Result<(), TaskError<RunError>> {
+    handle_schedule(link, _path, resubmit, false)
+}
+
+fn handle_schedule<ChainA: ChainHandle, ChainB: ChainHandle>(
+    link: &mut Link<ChainA, ChainB>,
+    _path: &Packet,
+    resubmit: Resubmit,
+    independent_cardano: bool,
+) -> Result<(), TaskError<RunError>> {
     if !link.a_to_b.has_pending_work() {
         return Ok(());
     }
@@ -714,7 +729,12 @@ pub(crate) fn handle_execute_schedule<ChainA: ChainHandle, ChainB: ChainHandle>(
         .refresh_schedule()
         .map_err(handle_link_error_in_task)?;
 
-    link.a_to_b.execute_schedule().map_err(|e| {
+    let result = if independent_cardano {
+        link.a_to_b.dispatch_cardano_packet()
+    } else {
+        link.a_to_b.execute_schedule()
+    };
+    result.map_err(|e| {
         if e.is_expired_or_frozen_error() {
             TaskError::Fatal(RunError::link(e).into())
         } else {
