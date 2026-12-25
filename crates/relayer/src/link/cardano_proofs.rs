@@ -346,6 +346,42 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 .is_ok_and(|v| v.is_empty())
     }
 
+    /// A pending update can take minutes. Never spend the acknowledgement
+    /// turn waiting on it when another packet has an accepted root. This one
+    /// height listing only affects priority. Assembly still checks the client,
+    /// trusting period and exact proof height before submission.
+    pub(super) fn select_cardano_packet(
+        &mut self,
+        queue: &mut VecDeque<OperationalData>,
+    ) -> Option<OperationalData> {
+        let first = queue.front()?.proofs_height;
+        let client = self.restore_dst_client();
+        let pending = client.in_flight_update_heights();
+        if pending.is_empty() && queue.iter().all(|op| op.proofs_height == first) {
+            return next_packet(queue, &mut self.receive_streak);
+        }
+        let Ok(heights) = client.fetch_consensus_state_heights() else {
+            return next_packet(queue, &mut self.receive_streak);
+        };
+        let retained: BTreeSet<_> = heights.into_iter().collect();
+        let covered = |op: &OperationalData| retained.contains(&op.proofs_height.increment());
+        let any_covered = queue.iter().any(covered);
+        let (mut ready, mut waiting): (VecDeque<_>, VecDeque<_>) =
+            queue.drain(..).partition(|op| {
+                let target = op.proofs_height.increment();
+                covered(op)
+                    || !eligible(op)
+                    || (!any_covered
+                        && !pending.iter().any(|h| {
+                            h.revision_number() == target.revision_number() && *h > target
+                        }))
+            });
+        let selected = next_packet(&mut ready, &mut self.receive_streak);
+        ready.append(&mut waiting);
+        *queue = ready;
+        selected
+    }
+
     fn reprove_cardano_operation(
         &self,
         operation: &OperationalData,
@@ -514,8 +550,9 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     }
 }
 
-// Yield between Cardano transactions. Receives use one transaction each and
-// the Gateway can pair two compatible successful acknowledgements.
+// Keep consecutive receives on the same proof together until the next
+// possible change of priority. The endpoint still builds, checks and signs
+// each receive separately. Always yield after one acknowledgement pair.
 pub(super) fn next_packet(
     ready: &mut VecDeque<OperationalData>,
     receive_streak: &mut usize,
@@ -541,12 +578,15 @@ pub(super) fn next_packet(
     .unwrap_or(0);
     let mut next = ready.remove(index)?;
     let size = if Some(index) == recv {
-        *receive_streak = if ack.is_some() {
-            *receive_streak + 1
+        let limit = if ack.is_some() {
+            MAX_RECEIVES - *receive_streak
         } else {
-            0
+            MAX_RECEIVES
         };
-        1
+        // An acknowledgement can arrive while these receives are being
+        // submitted. Count them even when the queue has no acknowledgement yet.
+        *receive_streak = (*receive_streak + next.batch.len().min(limit)).min(MAX_RECEIVES);
+        limit
     } else if Some(index) == ack {
         *receive_streak = 0;
         2

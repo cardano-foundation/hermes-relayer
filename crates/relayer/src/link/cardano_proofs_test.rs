@@ -84,6 +84,7 @@ struct State {
     unavailable_proofs: bool,
     wrong_leaf: bool,
     discovery_fails: bool,
+    height_listings: usize,
     frozen: bool,
     source_height: u64,
     queries: Vec<(Height, Sequence)>,
@@ -108,6 +109,7 @@ impl Default for State {
             unavailable_proofs: false,
             wrong_leaf: false,
             discovery_fails: false,
+            height_listings: 0,
             frozen: false,
             source_height: 40,
             queries: vec![],
@@ -171,6 +173,7 @@ fn runtime(
                         .unwrap();
                 }
                 ChainRequest::QueryConsensusStateHeights { reply_to, .. } => {
+                    state.height_listings += 1;
                     reply_to
                         .send(if state.discovery_fails {
                             Err(Error::query("discovery unavailable".into()))
@@ -1116,6 +1119,13 @@ fn queued_groups_share_initial_checks_and_preserve_individual_proof_heights() {
     executor.collect_cardano_events(&rx, &mut retry).unwrap();
     assert!(retry.is_empty());
     assert_eq!(executor.dst_operational_data.len(), 3);
+    // A later recovery scan can contain the same packet at a newer height.
+    fixture
+        .path
+        .events_to_operational_data(operation(1, 12, false, Duration::ZERO).into_events())
+        .unwrap();
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert_eq!(executor.dst_operational_data.len(), 3);
     {
         let state = fixture.state.lock().unwrap();
         assert_eq!(
@@ -1187,12 +1197,9 @@ fn late_receive_interrupts_packed_acks_without_starving_either_direction() {
             .extend(operation(n, 8, false, Duration::ZERO).batch);
     }
     ready.push_back(recv);
-    for n in 1..=4 {
-        assert_eq!(pop(&mut ready, &mut streak), [n]);
-    }
+    assert_eq!(pop(&mut ready, &mut streak), [1, 2, 3, 4]);
     assert_eq!(pop(&mut ready, &mut streak), [12, 13]);
-    assert_eq!(pop(&mut ready, &mut streak), [5]);
-    assert_eq!(pop(&mut ready, &mut streak), [6]);
+    assert_eq!(pop(&mut ready, &mut streak), [5, 6]);
     assert_eq!(pop(&mut ready, &mut streak), [14, 15]);
     assert!(ready.is_empty());
 }
@@ -1233,4 +1240,83 @@ fn prepares_a_new_receive_during_submission_without_starting_a_second_writer() {
     assert_eq!(fixture.state.lock().unwrap().packets.len(), 2);
     drop(executor);
     fixture.finish();
+}
+
+#[test]
+fn one_height_listing_keeps_unconfirmed_work_out_of_the_ready_queue() {
+    let mut fixture = Fixture::new();
+    let path = &mut fixture.path;
+    path.receive_streak = 4;
+    let mut queue = VecDeque::from([
+        operation(9, 20, true, Duration::ZERO),
+        operation(10, 20, false, Duration::ZERO),
+        operation(11, 4, false, Duration::ZERO),
+        operation(12, 4, false, Duration::ZERO),
+    ]);
+    assert_eq!(
+        path.select_cardano_packet(&mut queue)
+            .unwrap()
+            .proofs_height,
+        height(4)
+    );
+    assert_eq!(fixture.state.lock().unwrap().height_listings, 1);
+    assert_eq!(queue.len(), 3);
+    // The next turn observes a new header and a rollback of the previous one.
+    fixture.state.lock().unwrap().retained = BTreeMap::from([(height(21), 95)]);
+    path.receive_streak = 4;
+    let next = path.select_cardano_packet(&mut queue).unwrap();
+    assert_eq!(next.proofs_height, height(20));
+    assert!(matches!(
+        next.batch[0].event_with_height.event,
+        IbcEvent::WriteAcknowledgement(_)
+    ));
+    assert_eq!(fixture.state.lock().unwrap().height_listings, 2);
+    assert_eq!(queue.len(), 2);
+    fixture.finish();
+}
+
+#[test]
+fn an_ack_turn_is_due_even_when_the_fourth_receive_is_in_a_new_group() {
+    let mut streak = 3;
+    let mut receives = operation(2, 4, false, Duration::ZERO);
+    receives
+        .batch
+        .extend(operation(3, 4, false, Duration::ZERO).batch);
+    let mut queue = VecDeque::from([receives, operation(4, 4, true, Duration::ZERO)]);
+    assert_eq!(
+        cardano_proofs::next_packet(&mut queue, &mut streak)
+            .unwrap()
+            .batch
+            .len(),
+        1
+    );
+    assert_eq!(streak, 4);
+    let next = cardano_proofs::next_packet(&mut queue, &mut streak).unwrap();
+    assert!(matches!(
+        next.batch[0].event_with_height.event,
+        IbcEvent::WriteAcknowledgement(_)
+    ));
+    assert_eq!(streak, 0);
+    assert_eq!(queue.len(), 1);
+}
+
+#[test]
+fn a_new_ack_does_not_wait_for_a_second_group_of_receives() {
+    let mut streak = 0;
+    let mut receives = operation(1, 4, false, Duration::ZERO);
+    for seq in 2..=8 {
+        receives
+            .batch
+            .extend(operation(seq, 4, false, Duration::ZERO).batch);
+    }
+    let mut queue = VecDeque::from([receives]);
+    let first = cardano_proofs::next_packet(&mut queue, &mut streak).unwrap();
+    assert_eq!(first.batch.len(), 4);
+    queue.push_back(operation(1, 4, true, Duration::ZERO));
+    let next = cardano_proofs::next_packet(&mut queue, &mut streak).unwrap();
+    assert!(matches!(
+        next.batch[0].event_with_height.event,
+        IbcEvent::WriteAcknowledgement(_)
+    ));
+    assert_eq!(queue.front().unwrap().batch.len(), 4);
 }

@@ -894,18 +894,31 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         if retry.is_empty() && rx.is_empty() {
             return Ok(());
         }
-        self.prepared_packets = false;
         self.refresh_channel_route()?;
+        let key = |event: &IbcEvent| match event {
+            IbcEvent::SendPacket(event) => Some((false, event.packet.sequence)),
+            IbcEvent::WriteAcknowledgement(event) => Some((true, event.packet.sequence)),
+            _ => None,
+        };
+        // A clearing scan can rediscover the entire queue during one submission.
+        // Keep the original proof for identical events. Do not suppress retries
+        // of an in-flight transaction whose result is still unknown.
         let mut seen = HashMap::new();
+        for op in self.dst_operational_data.clone_vec() {
+            for msg in op.batch {
+                let event = msg.event_with_height.event;
+                if let Some(id) = key(&event) {
+                    seen.insert(id, event);
+                }
+            }
+        }
         let mut groups = Vec::new();
         retry.extend(rx.try_iter().take(rx.len().min(32)));
         for _ in 0..retry.len().min(32) {
             let mut group = retry.pop_front().expect("bounded snapshot");
             group.events.retain(|item| {
-                let key = match &item.event {
-                    IbcEvent::SendPacket(event) => (false, event.packet.sequence),
-                    IbcEvent::WriteAcknowledgement(event) => (true, event.packet.sequence),
-                    _ => return true,
+                let Some(key) = key(&item.event) else {
+                    return true;
                 };
                 if seen.get(&key) == Some(&item.event) {
                     return false;
@@ -918,6 +931,10 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             }
         }
 
+        if groups.is_empty() {
+            return Ok(());
+        }
+        self.prepared_packets = false;
         // Each event group keeps its own Cosmos proof height. Only the initial
         // destination checks are shared. The schedule is refreshed before relay.
         let snapshot = if groups.len() > 1
@@ -2358,17 +2375,9 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         }
         let worker = self.new_worker_path()?;
         self.prepare_queued_packets();
-        let (mut deferred, mut ready): (VecDeque<_>, VecDeque<_>) = self
-            .dst_operational_data
-            .take()
-            .into_iter()
-            .partition(|op| self.newer_update_pending(op));
-        if !deferred.is_empty() {
-            self.prepared_packets = false;
-        }
-        let next = cardano_proofs::next_packet(&mut ready, &mut self.receive_streak);
-        ready.append(&mut deferred);
-        if ready.is_empty() {
+        let mut ready = self.dst_operational_data.take();
+        let next = self.select_cardano_packet(&mut ready);
+        if next.is_none() || ready.is_empty() {
             self.prepared_packets = false;
         }
         self.dst_operational_data.replace(ready);

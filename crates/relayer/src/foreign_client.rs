@@ -2988,7 +2988,7 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
         skip_all,
         fields(client = %self)
     )]
-    fn fetch_consensus_state_heights(&self) -> Result<Vec<Height>, ForeignClientError> {
+    pub(crate) fn fetch_consensus_state_heights(&self) -> Result<Vec<Height>, ForeignClientError> {
         let mut heights = self
             .dst_chain
             .query_consensus_state_heights(QueryConsensusStateHeightsRequest {
