@@ -365,10 +365,10 @@ impl OgmiosTransactionEvaluator {
     pub(super) async fn batch_status<F, Fut>(
         &self,
         cbor: &[u8],
-        competing_wallet_spend: F,
+        competing_spend: F,
     ) -> Result<BatchStatus, Error>
     where
-        F: Fn(TransactionOutRef, u64) -> Fut,
+        F: Fn(TransactionOutRef, u64, &MintedTx<'_>) -> Fut,
         Fut: std::future::Future<Output = Result<bool, Error>>,
     {
         let tx: MintedTx<'_> =
@@ -420,7 +420,7 @@ impl OgmiosTransactionEvaluator {
                     .inputs
                     .iter()
                     .any(|i| TransactionOutRef::from_transaction_input(i) == input);
-            } else if !competing_wallet_spend(input, slot).await? {
+            } else if !competing_spend(input, slot, &tx).await? {
                 return Ok(BatchStatus::ObserveOnly);
             }
         }
@@ -1290,7 +1290,7 @@ mod tests {
             let client = OgmiosTransactionEvaluator::new_with_security(&url, None, None).unwrap();
             assert_eq!(
                 client
-                    .batch_status(&expiring_transaction(), |_, _| async { Ok(false) })
+                    .batch_status(&expiring_transaction(), |_, _, _| async { Ok(false) })
                     .await
                     .unwrap(),
                 if expected {
@@ -1326,7 +1326,7 @@ mod tests {
             let (url, server) = mock_ledger(replies);
             let client = OgmiosTransactionEvaluator::new_with_security(&url, None, None).unwrap();
             let status = client
-                .batch_status(&expiring_transaction(), |input, slot| async move {
+                .batch_status(&expiring_transaction(), |input, slot, _| async move {
                     assert_eq!(slot, 101);
                     Ok(input.transaction_id == [0x22; 32] && input.output_index == 1)
                 })
@@ -1348,7 +1348,7 @@ mod tests {
             let client = OgmiosTransactionEvaluator::new_with_security(&url, None, None).unwrap();
             assert_ne!(
                 client
-                    .batch_status(&expiring_transaction(), |_, _| async { Ok(false) })
+                    .batch_status(&expiring_transaction(), |_, _, _| async { Ok(false) })
                     .await
                     .unwrap(),
                 BatchStatus::Rebuild

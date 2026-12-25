@@ -516,12 +516,13 @@ impl KupoInputResolver {
         })
     }
 
-    /// Only a different transaction spending our own wallet output explains
-    /// a missing input. Never substitute a spend of a funded request.
-    pub(super) async fn competing_wallet_spend(
+    /// A missing input must have been spent by another transaction. Only
+    /// inputs identified as shared state by the signing policy can use the guard.
+    pub(super) async fn competing_batch_spend(
         &self,
         input: TransactionOutRef,
         signer: &str,
+        shared_guard: Option<&[u8]>,
         batch: &str,
         tip_slot: u64,
     ) -> Result<bool, Error> {
@@ -536,10 +537,16 @@ impl KupoInputResolver {
         let Some(spend) = &output.spent_at else {
             return Ok(false);
         };
+        let address = decode_kupo_address(&output.address)?;
+        let expected_address = match shared_guard {
+            Some(guard) => address == guard,
+            None => address == decode_kupo_address(signer)?,
+        };
+        tracing::debug!(%batch, input = %format_out_ref(&input), shared = shared_guard.is_some(),
+            %expected_address, spent_by = %spend.transaction_id, "Checking competing batch spend");
         Ok(matching.next().is_none()
             && output.transaction_id == hash
-            // Kupo can return Bech32 for the same address the keyring encodes as hex.
-            && decode_kupo_address(&output.address)? == decode_kupo_address(signer)?
+            && expected_address
             && spend.slot_no <= tip_slot
             && decode_fixed_hex::<32>(&spend.transaction_id, "Kupo spending transaction")?
                 != decode_fixed_hex::<32>(batch, "signed batch")?)
@@ -1277,7 +1284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wallet_conflict_needs_an_exact_output_spent_by_a_different_transaction() {
+    async fn batch_conflict_needs_an_exact_output_spent_by_a_different_transaction() {
         let address = [0x60; 29];
         let signer = hex::encode(address);
         let spent = |address: &str| {
@@ -1297,20 +1304,24 @@ mod tests {
             transaction_id: [0x11; 32],
             output_index: 3,
         };
-        for (body, batch, slot, expected) in [
-            (json!([wallet]), "33", 101, true),
-            (json!([spent(&signer)]), "33", 101, true),
-            (json!([wallet]), "22", 101, false),
-            (json!([guard]), "33", 101, false),
-            (json!([other_network]), "33", 101, false),
-            (json!([wallet]), "33", 99, false),
-            (json!([wallet, wallet]), "33", 101, false),
-            (json!([]), "33", 101, false),
+        for (body, batch, slot, shared, expected) in [
+            (json!([wallet]), "33", 101, None, true),
+            (json!([spent(&signer)]), "33", 101, None, true),
+            (json!([wallet]), "22", 101, None, false),
+            (json!([guard]), "33", 101, None, false),
+            (json!([other_network]), "33", 101, None, false),
+            (json!([wallet]), "33", 99, None, false),
+            (json!([wallet, wallet]), "33", 101, None, false),
+            (json!([]), "33", 101, None, false),
+            (json!([guard]), "33", 101, Some(&[0x70; 29][..]), true),
+            (json!([guard]), "22", 101, Some(&[0x70; 29][..]), false),
+            (json!([guard]), "33", 101, Some(&[0x71; 29][..]), false),
+            (json!([guard]), "33", 99, Some(&[0x70; 29][..]), false),
         ] {
             let (url, server) = mock_matches(body.to_string(), None, "spent");
             let resolver = KupoInputResolver::new_with_security(&url, None, None).unwrap();
             let conflict = resolver
-                .competing_wallet_spend(input.clone(), &signer, &batch.repeat(32), slot)
+                .competing_batch_spend(input.clone(), &signer, shared, &batch.repeat(32), slot)
                 .await
                 .unwrap();
             assert_eq!(conflict, expected);
