@@ -761,15 +761,47 @@ impl GatewayClient {
         Ok(response)
     }
 
-    /// Query consensus state heights for a specific client ID.
+    /// List the counterparty heights stored at one accepted Cardano block.
     pub async fn query_consensus_state_heights(
         &self,
         request: QueryConsensusStateHeightsRequest,
     ) -> Result<QueryConsensusStateHeightsResponse, Error> {
+        let at = self.query_latest_height().await?;
         let mut client = ClientQueryClient::new(self.proof_channel.clone());
-        let request = tonic::Request::new(request);
-        let response = client.consensus_state_heights(request).await?.into_inner();
-        Ok(response)
+        let query = Self::request_with_query_height(request.clone(), Some(at))?;
+        let status = match client.consensus_state_heights(query).await {
+            Ok(response) => return Ok(response.into_inner()),
+            Err(status) => status,
+        };
+
+        let fallback = Self::consensus_states_fallback(request, at, status)?;
+        let states = client.consensus_states(fallback).await?.into_inner();
+        Ok(QueryConsensusStateHeightsResponse {
+            consensus_state_heights: states
+                .consensus_states
+                .into_iter()
+                .filter_map(|s| s.height)
+                .collect(),
+            pagination: states.pagination,
+        })
+    }
+
+    // A timeout or outage must not trigger another, larger query.
+    fn consensus_states_fallback(
+        request: QueryConsensusStateHeightsRequest,
+        at: Height,
+        status: tonic::Status,
+    ) -> Result<tonic::Request<QueryConsensusStatesRequest>, Error> {
+        if status.code() != tonic::Code::Unimplemented {
+            return Err(status.into());
+        }
+        Self::request_with_query_height(
+            QueryConsensusStatesRequest {
+                client_id: request.client_id,
+                pagination: request.pagination,
+            },
+            Some(at),
+        )
     }
 
     /// Query all consensus states for a specific client ID.
@@ -777,10 +809,10 @@ impl GatewayClient {
         &self,
         request: QueryConsensusStatesRequest,
     ) -> Result<QueryConsensusStatesResponse, Error> {
+        let at = self.query_latest_height().await?;
         let mut client = ClientQueryClient::new(self.proof_channel.clone());
-        let request = tonic::Request::new(request);
-        let response = client.consensus_states(request).await?.into_inner();
-        Ok(response)
+        let request = Self::request_with_query_height(request, Some(at))?;
+        Ok(client.consensus_states(request).await?.into_inner())
     }
 
     /// Query header at a specific height
@@ -3859,6 +3891,36 @@ mod tests {
                 assert!(msg.contains("18446744073709551616"));
             }
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn consensus_fallback_keeps_the_block_client_and_page_only_for_unsupported_rpcs() {
+        let at = super::Height::new(0, 6357).unwrap();
+        let query = super::QueryConsensusStateHeightsRequest {
+            client_id: "07-tendermint-3".into(),
+            pagination: Some(super::PageRequest {
+                key: vec![7],
+                ..Default::default()
+            }),
+        };
+        let fallback = super::GatewayClient::consensus_states_fallback;
+        let request = fallback(query.clone(), at, tonic::Status::unimplemented("heights")).unwrap();
+        assert_eq!(
+            request.metadata().get("x-cosmos-block-height").unwrap(),
+            "6357"
+        );
+        assert_eq!(request.get_ref().client_id, query.client_id);
+        assert_eq!(request.get_ref().pagination, query.pagination);
+        for code in [
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::Unavailable,
+            tonic::Code::NotFound,
+        ] {
+            let result = fallback(query.clone(), at, tonic::Status::new(code, "query failed"));
+            assert!(
+                matches!(result, Err(super::Error::GatewayStatus {code: actual, ..}) if code == actual)
+            );
         }
     }
 
