@@ -214,7 +214,9 @@ impl LinkError {
     /// No packet has been submitted on these preparation failures.
     pub(crate) fn is_retryable_preparation(&self) -> bool {
         match self.detail() {
-            LinkErrorDetail::Query(_) => true,
+            // Initial proof RPCs wrap query failures separately. After discovery
+            // hands off a group, only the executor can retry it without a rescan.
+            LinkErrorDetail::Query(_) | LinkErrorDetail::PacketProofsConstructor(_) => true,
             LinkErrorDetail::Client(error) => {
                 matches!(
                     &error.source,

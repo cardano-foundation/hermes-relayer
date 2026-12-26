@@ -81,6 +81,7 @@ struct State {
     ack_queries: Vec<Vec<Sequence>>,
     channel_queries: usize,
     fail_acks: bool,
+    fail_next_packet_proof: bool,
     unavailable_proofs: bool,
     wrong_leaf: bool,
     discovery_fails: bool,
@@ -105,6 +106,7 @@ impl Default for State {
             ack_queries: vec![],
             channel_queries: 0,
             fail_acks: false,
+            fail_next_packet_proof: false,
             unavailable_proofs: false,
             wrong_leaf: false,
             discovery_fails: false,
@@ -229,6 +231,12 @@ fn runtime(
                     ..
                 } => {
                     state.queries.push((height, sequence));
+                    if std::mem::take(&mut state.fail_next_packet_proof) {
+                        reply_to
+                            .send(Err(Error::query("proof RPC unavailable".into())))
+                            .unwrap();
+                        continue;
+                    }
                     reply_to
                         .send(Ok(Proofs::new(
                             CommitmentProofBytes::try_from(MerkleProof {
@@ -984,6 +992,38 @@ fn queued_groups_share_initial_checks_and_preserve_individual_proof_heights() {
             ]
         );
     }
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn a_failed_initial_proof_is_retried_without_rediscovery() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let mut retry = VecDeque::new();
+    for seq in [1, 2] {
+        fixture
+            .path
+            .events_to_operational_data(operation(seq, 10, false, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    fixture.state.lock().unwrap().fail_next_packet_proof = true;
+    let result = executor.collect_cardano_events(&rx, &mut retry);
+    assert_eq!(retry.len(), 1);
+    result.unwrap();
+    assert!(rx.is_empty());
+    assert_eq!(executor.dst_operational_data.len(), 1);
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert!(retry.is_empty());
+    assert_eq!(executor.dst_operational_data.len(), 2);
+    assert_eq!(
+        fixture.state.lock().unwrap().queries,
+        vec![
+            (height(10), 1.into()),
+            (height(10), 2.into()),
+            (height(10), 1.into())
+        ]
+    );
     drop(executor);
     fixture.finish();
 }
