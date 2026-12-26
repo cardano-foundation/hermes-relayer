@@ -173,6 +173,30 @@ struct SourceSubmission {
     reply: crossbeam_channel::Receiver<Result<AsyncReply, LinkError>>,
 }
 
+struct CardanoDiscovery {
+    packets: crossbeam_channel::Sender<TrackedEvents>,
+    next_receive: crossbeam_channel::Sender<IbcEventWithHeight>,
+    queued: crossbeam_channel::Receiver<IbcEventWithHeight>,
+}
+
+impl CardanoDiscovery {
+    fn suggest_root(&self, send: IbcEventWithHeight) {
+        // There is only one producer. While a previous header is confirming,
+        // retain the newest send as the hint. Only the hint is replaceable.
+        let Err(crossbeam_channel::TrySendError::Full(mut next)) = self.next_receive.try_send(send)
+        else {
+            return;
+        };
+        if let Ok(previous) = self.queued.try_recv() {
+            debug!(old = %previous.height, new = %next.height, "Coalescing pending Cardano update hints");
+            if previous.height > next.height {
+                next = previous;
+            }
+        }
+        let _ = self.next_receive.try_send(next);
+    }
+}
+
 pub struct RelayPath<ChainA: ChainHandle, ChainB: ChainHandle> {
     channel: Channel<ChainA, ChainB>,
     refresh_cardano_route: bool,
@@ -193,7 +217,7 @@ pub struct RelayPath<ChainA: ChainHandle, ChainB: ChainHandle> {
     // Toggle for the transaction confirmation mechanism.
     confirm_txes: bool,
     source_submission: Option<SourceSubmission>,
-    discovery: Option<crossbeam_channel::Sender<TrackedEvents>>,
+    discovery: Option<CardanoDiscovery>,
     cardano_activity: Option<Arc<AtomicBool>>,
     independent_source_submission: bool,
 
@@ -795,7 +819,22 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             }
         });
 
-        // Transform the events into operational data items
+        // Only a new live send can trigger an early update. Recovery scans
+        // often include old packets for which a retained root already exists.
+        if let Some(discovery) = &self.discovery {
+            if let Some(send) = events
+                .events()
+                .iter()
+                .find(|ev| matches!(ev.event, IbcEvent::SendPacket(_)))
+            {
+                let pending = self.restore_dst_client().in_flight_update_heights();
+                if (!discovery.packets.is_empty() || !pending.is_empty())
+                    && !pending.iter().any(|h| *h > send.height)
+                {
+                    discovery.suggest_root(send.clone());
+                }
+            }
+        }
         self.events_to_operational_data(events)
     }
 
@@ -809,18 +848,36 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             return Ok(None);
         }
         let mut executor = self.new_worker_path()?;
-        let (tx, rx) = crossbeam_channel::unbounded();
         let active = Arc::new(AtomicBool::new(false));
         executor.cardano_activity = Some(active.clone());
         self.cardano_activity = Some(active);
-        self.discovery = Some(tx);
+        let mut updater = self.new_worker_path()?;
+        let (next_receive, hints) = crossbeam_channel::bounded(1);
+        let queued = hints.clone();
+        let span = tracing::Span::current();
+        std::thread::Builder::new().name("cardano-receive-update".into()).spawn(move || {
+            let _guard = span.enter();
+            for event in hints {
+                if let Err(error) = updater.prepare_receive_root(event) {
+                    debug!(%error, "early client update unavailable, leaving packet to normal dispatch");
+                }
+            }
+        }).map_err(|e| LinkError::channel_route(e.to_string()))?;
+        let (packets, rx) = crossbeam_channel::unbounded();
+        self.discovery = Some(CardanoDiscovery {
+            packets,
+            next_receive,
+            queued,
+        });
         Ok(Some((executor, rx)))
     }
 
     // A long confirmation wait can look idle to the command workers even
     // while the separate executor is draining or retrying a batch.
     pub(crate) fn cardano_executor_active(&self) -> bool {
-        self.discovery.as_ref().is_some_and(|tx| !tx.is_empty())
+        self.discovery
+            .as_ref()
+            .is_some_and(|d| !d.packets.is_empty())
             || self
                 .cardano_activity
                 .as_ref()
@@ -933,9 +990,9 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     ) -> Result<(), LinkError> {
         // Obtain the operational data for the source chain (mostly timeout packets) and for the
         // destination chain (e.g., receive packet messages).
-        if let Some(tx) = &self.discovery {
+        if let Some(discovery) = &self.discovery {
             if !events.is_empty() {
-                tx.send(events).map_err(|_| {
+                discovery.packets.send(events).map_err(|_| {
                     LinkError::channel_route("Cardano packet executor stopped".into())
                 })?;
             }
@@ -2246,6 +2303,11 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             ready = self.pack_cardano_acknowledgements(ready);
         }
         while let Some(od) = ready.pop_front() {
+            if self.newer_update_pending(&od) {
+                debug!(height = %od.proofs_height, "deferring packet batch for a newer pending client update");
+                unprocessed.push_back(od);
+                continue;
+            }
             match self.relay_from_operational_data::<relay_sender::AsyncSender>(od.clone()) {
                 Ok(reply) => self.enqueue_pending_tx(reply, od),
                 Err(error)
