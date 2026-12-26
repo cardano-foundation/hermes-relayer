@@ -614,15 +614,23 @@ fn collect_event<F>(
     }
 }
 
-// A Cardano send can arrive before the live HostState is accepted for proofs.
+// A Cardano send or acknowledgement can arrive before the live root is accepted.
 // Rediscovering the counterparty then can lose the event before it reaches the
 // worker. The worker rechecks both channel ends at accepted heights before relay.
 fn active_packet_route<'a>(
     objects: impl Iterator<Item = &'a Object>,
     chain: &ChainId,
-    port: &PortId,
-    channel: &ChannelId,
+    event: &IbcEvent,
 ) -> Option<Object> {
+    // Acknowledgements are written on the receiving end of the packet.
+    let (port, channel) = match event {
+        IbcEvent::SendPacket(send) => (&send.packet.source_port, &send.packet.source_channel),
+        IbcEvent::WriteAcknowledgement(ack) => (
+            &ack.packet.destination_port,
+            &ack.packet.destination_channel,
+        ),
+        _ => return None,
+    };
     let mut routes = objects.filter(|object| {
         matches!(object, Object::Packet(path)
             if &path.src_chain_id == chain
@@ -642,6 +650,16 @@ pub fn collect_events(
     let mut collected =
         CollectedEvents::new(batch.height, batch.chain_id.clone(), batch.tracking_id);
 
+    let active_route = |event: &IbcEvent| {
+        if !matches!(
+            config.find_chain(&batch.chain_id),
+            Some(ChainConfig::Cardano(_))
+        ) {
+            return None;
+        }
+        let active = workers.handles().filter(|worker| !worker.is_stopped());
+        active_packet_route(active.map(|worker| worker.object()), &batch.chain_id, event)
+    };
     let mode = config.mode;
 
     for event_with_height in &batch.events {
@@ -768,19 +786,8 @@ pub fn collect_events(
                     event_with_height.clone(),
                     mode.packets.enabled,
                     || {
-                        if matches!(
-                            config.find_chain(&batch.chain_id),
-                            Some(ChainConfig::Cardano(_))
-                        ) {
-                            let active = workers.handles().filter(|worker| !worker.is_stopped());
-                            if let Some(route) = active_packet_route(
-                                active.map(|worker| worker.object()),
-                                &batch.chain_id,
-                                &packet.packet.source_port,
-                                &packet.packet.source_channel,
-                            ) {
-                                return Some(route);
-                            }
+                        if let Some(route) = active_route(&event_with_height.event) {
+                            return Some(route);
                         }
                         Object::for_send_packet(packet, src_chain)
                             .inspect_err(|error| {
@@ -804,7 +811,15 @@ pub fn collect_events(
                     &mut collected,
                     event_with_height.clone(),
                     mode.packets.enabled,
-                    || Object::for_write_ack(packet, src_chain).ok(),
+                    || {
+                        if let Some(route) = active_route(&event_with_height.event) {
+                            return Some(route);
+                        }
+                        Object::for_write_ack(packet, src_chain).inspect_err(|error| {
+                            warn!(%error, height = %batch.height, sequence = %packet.packet.sequence,
+                                "failed to discover packet route for acknowledgement");
+                        }).ok()
+                    },
                 );
             }
             IbcEvent::CloseInitChannel(ref packet) => {
@@ -1241,7 +1256,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_unique_packet_worker_can_take_a_cardano_send() {
+    fn active_worker_must_match_the_local_end_of_a_send_or_acknowledgement() {
+        use ibc_relayer_types::core::ics04_channel::{
+            events::{SendPacket, WriteAcknowledgement},
+            packet::Packet,
+        };
         let path = crate::object::Packet {
             src_chain_id: ChainId::from_string("cardano-devnet"),
             src_port_id: PortId::transfer(),
@@ -1265,24 +1284,39 @@ mod tests {
             dst_chain_id: ChainId::from_string("cosmos-2"),
             ..path.clone()
         });
-        let route = |objects: &[Object]| {
-            active_packet_route(
-                objects.iter(),
-                &path.src_chain_id,
-                &path.src_port_id,
-                &path.src_channel_id,
-            )
+        let packet = Packet {
+            source_port: path.src_port_id.clone(),
+            source_channel: path.src_channel_id.clone(),
+            destination_port: "other".parse().unwrap(),
+            destination_channel: ChannelId::new(4),
+            ..Default::default()
         };
-        assert_eq!(route(&[]), None);
+        let peer = Object::Packet(crate::object::Packet {
+            src_port_id: packet.destination_port.clone(),
+            src_channel_id: packet.destination_channel.clone(),
+            ..path.clone()
+        });
+        let send = IbcEvent::SendPacket(SendPacket {
+            packet: packet.clone(),
+        });
+        let ack = IbcEvent::WriteAcknowledgement(WriteAcknowledgement {
+            packet,
+            ack: vec![1],
+        });
+        let route = |objects: &[Object], event| {
+            active_packet_route(objects.iter(), &path.src_chain_id, event)
+        };
+        assert_eq!(route(&[], &send), None);
         assert_eq!(
-            route(&[other_channel.clone(), other_port, other_chain]),
+            route(&[other_channel, other_port, other_chain], &send),
             None
         );
-        assert_eq!(
-            route(&[worker.clone(), other_channel]),
-            Some(worker.clone())
-        );
-        assert_eq!(route(&[worker, ambiguous]), None);
+        assert_eq!(route(std::slice::from_ref(&worker), &ack), None);
+        let workers = [worker.clone(), peer.clone()];
+        assert_eq!(route(&workers, &send), Some(worker.clone()));
+        assert_eq!(route(&workers, &ack), Some(peer.clone()));
+        assert_eq!(route(&[worker, ambiguous], &send), None);
+        assert_eq!(route(&[peer.clone(), peer], &ack), None);
     }
 
     #[test]
