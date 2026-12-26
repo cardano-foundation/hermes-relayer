@@ -1953,7 +1953,17 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         let collect_ready = target_chain == OperationalDataTarget::Destination
             && matches!(self.dst_chain().config(), Ok(ChainConfig::Cardano(_)));
 
+        let mut draining = false;
         while let Some(od) = operations.next() {
+            if collect_ready && self.unordered_channel() {
+                if let Some(retry_at) = od.lane_retry_at {
+                    draining = true;
+                    if Instant::now() < retry_at {
+                        unprocessed.push_back(od);
+                        continue;
+                    }
+                }
+            }
             match self.delay_elapsed(&od) {
                 Ok(elapsed) => {
                     if elapsed {
@@ -2007,10 +2017,56 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         if collect_ready {
             self.reuse_cardano_proof_heights(&mut ready);
             ready = self.pack_cardano_acknowledgements(ready);
+            if draining {
+                cardano_proofs::prioritize_settlements(&mut ready);
+            }
         }
         while let Some(od) = ready.pop_front() {
             match self.relay_from_operational_data::<relay_sender::AsyncSender>(od.clone()) {
                 Ok(reply) => self.enqueue_pending_tx(reply, od),
+                Err(error) if self.unordered_channel() && error.full_cardano_lane().is_some() => {
+                    let mut od = od;
+                    let (sequence, submitted) = error.full_cardano_lane().unwrap();
+                    let Some(index) = od.batch.iter().position(|m| {
+                        matches!(
+                            &m.event_with_height.event, IbcEvent::SendPacket(send)
+                                if u64::from(send.packet.sequence) == sequence
+                        )
+                    }) else {
+                        unprocessed.extend(ready);
+                        return Err((unprocessed, error));
+                    };
+                    // The adapter signs receives one at a time and never reorders
+                    // acknowledgements across a receive. Split at the first unsigned one.
+                    let mut suffix = od.batch.split_off(index);
+                    let blocked = suffix.remove(0);
+                    let mut retry = od.clone();
+                    retry.batch = vec![blocked];
+                    retry.lane_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                    unprocessed.push_back(retry);
+                    if !suffix.is_empty() {
+                        let mut next = od.clone();
+                        next.batch = suffix;
+                        next.lane_retry_at = None;
+                        ready.push_front(next);
+                    }
+                    if !od.batch.is_empty() && !submitted.is_empty() {
+                        self.enqueue_pending_tx(
+                            AsyncReply {
+                                responses: submitted.to_vec(),
+                            },
+                            od,
+                        );
+                    }
+                    if !draining {
+                        draining = true;
+                        cardano_proofs::prioritize_settlements(&mut ready);
+                    }
+                    info!(
+                        sequence,
+                        "Deferring only the receive that needs a new Cardano balance entry"
+                    );
+                }
                 Err(error)
                     if self.unordered_channel() && error.superseded_cardano_update().is_some() =>
                 {

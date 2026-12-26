@@ -593,7 +593,7 @@ impl CardanoChainEndpoint {
         // Resolve values and independently evaluate the exact candidate before
         // loading private key material. Neither trust decision depends on the
         // Gateway that built the transaction.
-        let (resolved_inputs, _) = tokio::try_join!(
+        let (mut resolved_inputs, _) = tokio::try_join!(
             async {
                 self.input_resolver
                     .resolve_unsigned_transaction_with_overlay(&unsigned_tx_bytes, overlay)
@@ -619,6 +619,13 @@ impl CardanoChainEndpoint {
                 }
             }
         )?;
+        if intent.is_funded_compaction() {
+            resolved_inputs.references = self
+                .input_resolver
+                .compaction_references(&unsigned_tx_bytes)
+                .await
+                .map_err(|e| Error::send_tx(e.to_string()))?;
+        }
         if intent.is_transfer_admission() {
             validate_key_only_transaction(&unsigned_tx_bytes, &resolved_inputs).map_err(
                 |error| Error::send_tx(format!("Invalid key-only user intent: {error}")),
@@ -755,13 +762,18 @@ impl CardanoChainEndpoint {
                         assert_submitted_tx_hash(&built.included_tx_hash, &response.tx_hash)?;
                         Ok(Some(response))
                     }
-                    "initialize" | "send" => {
-                        let intent = SigningIntent::packet_batch(
+                    "initialize" | "send" | "compact" => {
+                        let mut intent = SigningIntent::packet_batch(
                             original,
                             hash,
                             built.stage == "initialize",
                         )
                         .map_err(|e| Error::send_tx(e.to_string()))?;
+                        if built.stage == "compact" {
+                            intent = intent
+                                .compaction()
+                                .map_err(|e| Error::send_tx(e.to_string()))?;
+                        }
                         let unsigned = super::gateway_client::UnsignedTx::from_packet_batch(&built)
                             .map_err(|error| Error::send_tx(error.to_string()))?;
                         let (response, _) =
@@ -1238,16 +1250,21 @@ impl CardanoChainEndpoint {
         if batch.stage == "idle" {
             return Ok(None);
         }
-        if batch.stage != "send" && batch.stage != "initialize" {
+        if !matches!(batch.stage.as_str(), "send" | "initialize" | "compact") {
             return Err(Error::send_tx("unexpected executor batch stage".into()));
         }
         let hash = batch
             .intent_tx_hashes
             .first()
             .ok_or_else(|| Error::send_tx("batch has no funded request".into()))?;
-        let intent =
+        let mut intent =
             SigningIntent::funded_batch("transfer", channel, hash, batch.stage == "initialize")
                 .map_err(|error| Error::send_tx(error.to_string()))?;
+        if batch.stage == "compact" {
+            intent = intent
+                .compaction()
+                .map_err(|e| Error::send_tx(e.to_string()))?;
+        }
         let unsigned = super::gateway_client::UnsignedTx::from_packet_batch(&batch)
             .map_err(|error| Error::send_tx(error.to_string()))?;
         tracing::info!(%channel, stage = %batch.stage,
@@ -2036,7 +2053,15 @@ impl ChainEndpoint for CardanoChainEndpoint {
                         &mut tracked_msgs.msgs[message_index..],
                         SubmissionMode::CheckTx,
                     )
-                    .await?
+                    .await
+                    .map_err(|error| match error.detail() {
+                        // Preserve the inclusion receipts for the successful prefix.
+                        // A capacity failure only describes the next unsigned receive.
+                        crate::error::ErrorDetail::CardanoLaneFull(full) => {
+                            Error::cardano_lane_full(full.sequence, std::mem::take(&mut responses))
+                        }
+                        _ => error,
+                    })?
                 else {
                     message_index += 1;
                     continue;
@@ -4380,16 +4405,17 @@ fn cardano_latest_height_unhealthy_error(
     }
 }
 
-fn receive_inputs_busy(error: &super::error::Error) -> bool {
-    let super::error::Error::GatewayStatus {
-        code: tonic::Code::Unavailable,
-        message,
-    } = error
-    else {
+fn packet_build_error(error: &super::error::Error, status: tonic::Code, reason: &str) -> bool {
+    let super::error::Error::GatewayStatus { code, message } = error else {
         return false;
     };
-    serde_json::from_str::<serde_json::Value>(message)
-        .is_ok_and(|v| v["error"]["code"] == "PACKET_INPUTS_BUSY")
+    *code == status
+        && serde_json::from_str::<serde_json::Value>(message)
+            .is_ok_and(|v| v["error"]["code"] == reason)
+}
+
+fn receive_inputs_busy(error: &super::error::Error) -> bool {
+    packet_build_error(error, tonic::Code::Unavailable, "PACKET_INPUTS_BUSY")
 }
 
 // After submitting maintenance, rebuild only once it has been observed on the ledger.
@@ -4407,6 +4433,7 @@ where
 {
     let mut initializations = 0;
     let mut consolidations = 0;
+    let mut compacted = false;
     let mut busy_retries = 0;
     loop {
         // A reservation conflict occurs before signing. Never retry submission or
@@ -4424,9 +4451,14 @@ where
                 continue;
             }
             Err(error) => {
+                if packet_build_error(&error, tonic::Code::FailedPrecondition, "PACKET_LANE_FULL") {
+                    if let Some(sequence) = original.receive_sequence() {
+                        return Err(Error::cardano_lane_full(sequence, Vec::new()));
+                    }
+                }
                 return Err(Error::send_tx(format!(
                     "Failed to build packet transaction: {error}"
-                )))
+                )));
             }
         };
         if original.is_successful_transfer_acknowledgement()
@@ -4465,6 +4497,20 @@ where
                 }
                 initializations += 1;
                 SigningIntent::packet_initialization(original)
+            }
+            "CompactPacketBalances" => {
+                if compacted {
+                    // A race filled the target again. Hand back to the queue
+                    // instead of authorizing another fee in this attempt.
+                    let sequence = original
+                        .receive_sequence()
+                        .ok_or_else(|| Error::send_tx("expected receive".into()))?;
+                    return Err(Error::cardano_lane_full(sequence, Vec::new()));
+                }
+                compacted = true;
+                original
+                    .compaction()
+                    .map_err(|e| Error::send_tx(e.to_string()))?
             }
             "ConsolidatePacketLiquidity" => {
                 // Each transaction still obeys the operator's fee and wallet limits.
@@ -4914,6 +4960,66 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[tokio::test]
+    async fn only_a_definite_pre_signing_capacity_failure_can_defer_a_receive() {
+        let reason = r#"{"error":{"code":"PACKET_LANE_FULL"}}"#;
+        for (status, expected) in [
+            (tonic::Status::failed_precondition(reason), true),
+            (tonic::Status::unavailable(reason), false),
+            (
+                tonic::Status::failed_precondition("PACKET_LANE_FULL"),
+                false,
+            ),
+        ] {
+            let error = submit_packet_with_maintenance(
+                &receive_intent("transfer", 20),
+                || std::future::ready(Err(status.clone().into())),
+                |_, _| async { panic!("unexpected signing attempt") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                matches!(error.detail(),crate::error::ErrorDetail::CardanoLaneFull(e) if e.sequence==20),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_is_maintenance_and_never_counts_as_a_receive() {
+        let builds = std::cell::Cell::new(0);
+        for repeated in [false, true] {
+            builds.set(0);
+            let mut submissions = Vec::new();
+            let result = submit_packet_with_maintenance(
+                &receive_intent("transfer", 4),
+                || async {
+                    builds.set(builds.get() + 1);
+                    Ok(packet_build(if builds.get() == 1 || repeated {
+                        "CompactPacketBalances"
+                    } else {
+                        "MsgRecvPacket"
+                    }))
+                },
+                |unsigned, _| {
+                    submissions.push(unsigned.description);
+                    std::future::ready(Ok(submitted_at(Some(height(2)))))
+                },
+            )
+            .await;
+            assert_eq!(builds.get(), 2);
+            if repeated {
+                assert!(matches!(
+                    result.unwrap_err().detail(),
+                    crate::error::ErrorDetail::CardanoLaneFull(_)
+                ));
+                assert_eq!(submissions, ["CompactPacketBalances"]);
+            } else {
+                assert!(result.unwrap().is_some());
+                assert_eq!(submissions, ["CompactPacketBalances", "MsgRecvPacket"]);
+            }
+        }
+    }
     fn busy_inputs() -> super::super::error::Error {
         tonic::Status::unavailable(r#"{"error":{"code":"PACKET_INPUTS_BUSY"}}"#).into()
     }

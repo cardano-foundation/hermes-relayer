@@ -18,6 +18,17 @@ impl Fixture {
             include_str!("fixtures/packet-lane-signing.json")
         })
         .unwrap();
+        let mut data = data;
+        if name.starts_with("compact-") {
+            let mut compact: JsonValue =
+                serde_json::from_str(include_str!("fixtures/packet-compaction-signing.json"))
+                    .unwrap();
+            for root in ["state", "guard"] {
+                data["manifest"]["packet_state"][root] = compact["state"][root].take();
+            }
+            data["cases"] = compact["cases"].take();
+            data["signer"] = compact["signer"].take();
+        }
         let row = data["cases"]
             .as_array()
             .unwrap()
@@ -25,10 +36,10 @@ impl Fixture {
             .find(|row| row["name"] == name)
             .unwrap();
         let signer = data["signer"].as_str().unwrap().to_string();
-        let intent = if name == "consolidate" {
+        let intent = if name == "consolidate" || name == "compact-receive" {
             let message = MsgRecvPacket {
                 packet: Some(super::super::generated::ibc::core::channel::v1::Packet {
-                    sequence: 1, source_port: "transfer".into(), source_channel: "channel-7".into(),
+                    sequence: if name=="compact-receive"{2}else{1}, source_port: "transfer".into(), source_channel: "channel-7".into(),
                     destination_port: "transfer".into(), destination_channel: "channel-0".into(),
                     data: serde_json::to_vec(&serde_json::json!({"denom": "transfer/channel-7/6c6f76656c616365", "amount": "12000000", "sender": "cosmos1sender", "receiver": signer, "memo": ""})).unwrap(),
                     timeout_height: None, timeout_timestamp: 1800000000000000000,
@@ -41,8 +52,12 @@ impl Fixture {
                 0,
             )
             .unwrap();
-            SigningIntent::packet_consolidation(&original).unwrap()
-        } else if name == "send" {
+            if name == "compact-receive" {
+                original.compaction().unwrap()
+            } else {
+                SigningIntent::packet_consolidation(&original).unwrap()
+            }
+        } else if name == "send" || name == "compact-send" {
             SigningIntent::funded_batch(
                 "transfer",
                 "channel-0",
@@ -63,6 +78,11 @@ impl Fixture {
             } else {
                 intent
             }
+        };
+        let intent = if name == "compact-send" {
+            intent.compaction().unwrap()
+        } else {
+            intent
         };
         let resolve = |kind: &str| {
             row[kind]
@@ -116,6 +136,11 @@ impl Fixture {
             resolved: ResolvedTransactionInputs {
                 regular: resolve("regular"),
                 collateral: resolve("collateral"),
+                references: if name == "compact-send" {
+                    resolve("references")
+                } else {
+                    BTreeMap::new()
+                },
             },
         }
     }
@@ -575,4 +600,58 @@ fn escrow_exemption_requires_existing_identity_and_backed_principal() {
         0,
         "ordinary settlement cannot inflate the original principal"
     );
+}
+
+#[test]
+fn compaction_is_bound_to_the_transfer_lane_and_funded_intent() {
+    let mut recv = Fixture::load("compact-receive");
+    recv.validate(&recv.bytes).unwrap();
+    recv.intent.packet.as_mut().unwrap().sequence = 1;
+    assert!(recv.validate(&recv.bytes).is_err());
+    recv.intent.packet.as_mut().unwrap().sequence = 2;
+    recv.intent.transfer.as_mut().unwrap().action = TransferAction::Refund;
+    assert!(recv.validate(&recv.bytes).is_err());
+    let mut send = Fixture::load("compact-send");
+    send.validate(&send.bytes).unwrap();
+    let mut tx = send.transaction();
+    let mut refs = tx
+        .transaction_body
+        .reference_inputs
+        .take()
+        .unwrap()
+        .to_vec();
+    refs[0].index += 1;
+    tx.transaction_body.reference_inputs = Some(refs.try_into().unwrap());
+    assert!(send.validate(&minicbor::to_vec(tx).unwrap()).is_err());
+    let saved = send.intent.funded_intent;
+    send.intent.funded_intent = Some([5; 32]);
+    assert!(send.validate(&send.bytes).is_err());
+    send.intent.funded_intent = saved;
+    send.resolved
+        .references
+        .retain(|id, _| Some(id.transaction_id) != saved);
+    assert!(send.validate(&send.bytes).is_err());
+}
+
+#[test]
+fn compaction_refuses_minting_different_payouts_or_pending_obligations() {
+    let mut f = Fixture::load("compact-receive");
+    let mut tx = f.transaction();
+    tx.transaction_body.mint = Fixture::load("send").transaction().transaction_body.mint;
+    assert!(f.validate(&minicbor::to_vec(tx).unwrap()).is_err());
+    let mut tx = f.transaction();
+    tx.transaction_body.outputs.swap_remove(0);
+    assert!(f.validate(&minicbor::to_vec(tx).unwrap()).is_err());
+    let guard = f
+        .resolved
+        .regular
+        .values_mut()
+        .find(|input| !input.assets.is_empty())
+        .unwrap();
+    let mut data: PlutusData = minicbor::decode(guard.inline_datum.as_deref().unwrap()).unwrap();
+    if let PlutusData::Constr(fields) = &mut data {
+        fields.fields[6] = fields.fields[11].clone();
+    }
+    guard.inline_datum = Some(minicbor::to_vec(data).unwrap());
+    assert!(f.validate(&f.bytes).is_err());
 }

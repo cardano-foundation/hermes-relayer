@@ -867,6 +867,7 @@ impl TransactionSigningPolicy {
                 required_scripts: match intent.operation.as_str() {
                     "/ibc.applications.transfer.v1.MsgTransfer" => vec![],
                     "InitializePacketLanes" => vec!["packetstate"],
+                    "CompactPacketBalances" => vec!["packetguard"],
                     _ => vec!["packetbatch"],
                 },
                 required_mint_scripts: vec![],
@@ -3858,6 +3859,13 @@ impl SigningIntent {
         self.operation == "/ibc.applications.transfer.v1.MsgTransfer"
     }
 
+    pub(super) fn receive_sequence(&self) -> Option<u64> {
+        self.packet
+            .as_ref()
+            .filter(|_| self.is_transfer_receive())
+            .map(|packet| packet.sequence)
+    }
+
     pub(super) fn is_transfer_receive(&self) -> bool {
         self.operation == "/ibc.core.channel.v1.MsgRecvPacket" && self.uses_packet_lanes()
     }
@@ -3938,6 +3946,24 @@ impl SigningIntent {
         intent.transfer = None;
         intent.external_output = None;
         intent
+    }
+
+    pub(super) fn compaction(&self) -> Result<Self, Error> {
+        if !(self.is_transfer_receive()
+            || self.operation == "PacketBatch" && self.funded_intent.is_some())
+        {
+            return Err(Error::Signer(
+                "compaction requires a transfer receive or funded send".into(),
+            ));
+        }
+        let mut intent = self.clone();
+        intent.operation = "CompactPacketBalances".into();
+        intent.external_output = None;
+        Ok(intent)
+    }
+
+    pub(super) fn is_funded_compaction(&self) -> bool {
+        self.operation == "CompactPacketBalances" && self.funded_intent.is_some()
     }
 
     pub fn packet_consolidation(original: &Self) -> Result<Self, Error> {

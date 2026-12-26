@@ -94,6 +94,13 @@ define_error! {
             }
             |e| { format!("DeliverTx Commit returns error: {0}. RawResult: {1:?}", e.detail, e.tx) },
 
+        CardanoLaneFull
+            {
+                sequence: u64,
+                submitted: Vec<TxSyncResponse>,
+            }
+            |e| { format_args!("Cardano packet {} needs space in its lane", e.sequence) },
+
         SendTx
             {
                 detail: String

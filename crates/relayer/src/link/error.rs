@@ -201,6 +201,23 @@ impl LinkError {
             .then_some(proof.height)
     }
 
+    pub(super) fn full_cardano_lane(
+        &self,
+    ) -> Option<(
+        u64,
+        &[tendermint_rpc::endpoint::broadcast::tx_sync::Response],
+    )> {
+        let LinkErrorDetail::Relayer(error) = self.detail() else {
+            return None;
+        };
+        match &error.source {
+            crate::error::ErrorDetail::CardanoLaneFull(full) => {
+                Some((full.sequence, &full.submitted))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn superseded_cardano_update(&self) -> Option<Height> {
         let LinkErrorDetail::Client(error) = self.detail() else {
             return None;
