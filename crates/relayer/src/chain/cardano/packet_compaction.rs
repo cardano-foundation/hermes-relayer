@@ -3,6 +3,7 @@
 use super::*;
 
 const MAX_BALANCES: usize = 8;
+const MAX_SEND_WINDOW_NS: u64 = 86_400 * 1_000_000_000;
 
 fn datum(input: &ResolvedInput) -> Result<PlutusData, String> {
     minicbor::decode(
@@ -55,6 +56,7 @@ fn has_room(lane: &[PlutusData], key: &[u8]) -> Result<bool, String> {
 impl TransactionSigningPolicy {
     fn compaction_target(
         &self,
+        body: &pallas_primitives::conway::MintedTransactionBody<'_>,
         intent: &SigningIntent,
         resolved: &ResolvedTransactionInputs,
     ) -> Result<(String, u64, Vec<u8>), String> {
@@ -105,6 +107,24 @@ impl TransactionSigningPolicy {
             .ok_or("missing referenced funded intent")?;
         let raw = datum(request)?;
         let record = fields(&raw, 5, &channel)?;
+        // The funded request is only referenced. Its spending validator
+        // never runs, so independently enforce the send timeout window.
+        let clock = resolved
+            .compaction_clock
+            .as_ref()
+            .ok_or("missing compaction clock")?;
+        let from = body
+            .validity_interval_start
+            .and_then(|s| clock.unix_ns(s))
+            .ok_or("unknown compaction validity start")?;
+        let to = body
+            .ttl
+            .and_then(|s| clock.unix_ns(s))
+            .ok_or("unknown compaction validity end")?;
+        let timeout = plutus_u64(&record[4]).ok_or("invalid funded request timeout")?;
+        if from >= to || timeout <= to || timeout - from > MAX_SEND_WINDOW_NS {
+            return Err("funded request timeout outside the send window".into());
+        }
         let payload = constructor_fields(&record[3], 0)
             .filter(|f| f.len() == 5)
             .ok_or("invalid funded payload")?;
@@ -172,7 +192,7 @@ impl TransactionSigningPolicy {
         {
             return Err("receive compaction requires only the guard reference".into());
         }
-        let (channel, sequence, key) = self.compaction_target(intent, resolved)?;
+        let (channel, sequence, key) = self.compaction_target(body, intent, resolved)?;
         let count = self
             .packet_lanes
             .lane_count

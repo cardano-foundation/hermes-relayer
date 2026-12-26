@@ -136,6 +136,16 @@ impl Fixture {
             resolved: ResolvedTransactionInputs {
                 regular: resolve("regular"),
                 collateral: resolve("collateral"),
+                // The emulator starts at Unix second 1_800_000_000 with one-second slots.
+                compaction_clock: (name == "compact-send").then(|| {
+                    super::super::transaction_evaluator::CompactionClock {
+                        system_start_ns: 1_800_000_000_000_000_000,
+                        eras: vec![serde_json::json!({
+                            "start": {"slot": 0, "time": {"seconds": 0}},
+                            "parameters": {"slotLength": {"milliseconds": 1000}}
+                        })],
+                    }
+                }),
                 references: if name == "compact-send" {
                     resolve("references")
                 } else {
@@ -631,6 +641,43 @@ fn compaction_is_bound_to_the_transfer_lane_and_funded_intent() {
         .references
         .retain(|id, _| Some(id.transaction_id) != saved);
     assert!(send.validate(&send.bytes).is_err());
+}
+
+#[test]
+fn compaction_requires_an_unexpired_funded_request() {
+    let mut f = Fixture::load("compact-send");
+    f.validate(&f.bytes).unwrap();
+    let hash = f.intent.funded_intent.unwrap();
+    // The fixture is valid from slot 40 until slot 100.
+    let end = 1_800_000_100_000_000_000_i64;
+    let limit = 1_800_086_440_000_000_000_i64;
+    for (timeout, accepted) in [
+        (-1, false),
+        (1, false),
+        (end - 1, false),
+        (end, false),
+        (end + 1, true),
+        (limit, true),
+        (limit + 1, false),
+    ] {
+        let (_, request) = f
+            .resolved
+            .references
+            .iter_mut()
+            .find(|(r, _)| r.transaction_id == hash)
+            .unwrap();
+        let mut data: PlutusData =
+            minicbor::decode(request.inline_datum.as_deref().unwrap()).unwrap();
+        let PlutusData::Constr(fields) = &mut data else {
+            panic!("expected funded request")
+        };
+        fields.fields[4] = PlutusData::BigInt(BigInt::Int(timeout.into()));
+        request.inline_datum = Some(minicbor::to_vec(data).unwrap());
+        assert_eq!(f.validate(&f.bytes).is_ok(), accepted, "timeout {timeout}");
+    }
+    let mut f = Fixture::load("compact-send");
+    f.resolved.compaction_clock = None;
+    assert!(f.validate(&f.bytes).is_err());
 }
 
 #[test]

@@ -221,6 +221,7 @@ pub struct ResolvedTransactionInputs {
     pub regular: BTreeMap<TransactionOutRef, ResolvedInput>,
     pub collateral: BTreeMap<TransactionOutRef, ResolvedInput>,
     pub references: BTreeMap<TransactionOutRef, ResolvedInput>,
+    pub compaction_clock: Option<super::transaction_evaluator::CompactionClock>,
 }
 
 impl ResolvedTransactionInputs {
@@ -395,7 +396,7 @@ impl KupoInputResolver {
         Ok(ResolvedTransactionInputs {
             regular,
             collateral,
-            references: BTreeMap::new(),
+            ..Default::default()
         })
     }
 

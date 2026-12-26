@@ -94,6 +94,41 @@ pub(super) enum BatchStatus {
     Rebuild,
 }
 
+/// The signing node's clock for checking funded requests against the signed slots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionClock {
+    pub(super) system_start_ns: u64,
+    pub(super) eras: Vec<JsonValue>,
+}
+
+impl CompactionClock {
+    pub(super) fn unix_ns(&self, slot: u64) -> Option<u64> {
+        // Era times are relative to system start. Slots in earlier eras can
+        // have a different length, so only extrapolate within one era.
+        let mut time = None;
+        for era in &self.eras {
+            let start = era["start"]["slot"].as_u64()?;
+            if slot < start || (!era["end"].is_null() && slot >= era["end"]["slot"].as_u64()?) {
+                continue;
+            }
+            let length = era["parameters"]["slotLength"]["milliseconds"].as_u64()?;
+            if time.is_some() || length == 0 {
+                return None;
+            }
+            let offset = era["start"]["time"]["seconds"]
+                .as_u64()?
+                .checked_mul(1_000_000_000)?;
+            let elapsed = (slot - start).checked_mul(length)?.checked_mul(1_000_000)?;
+            time = Some(
+                self.system_start_ns
+                    .checked_add(offset)?
+                    .checked_add(elapsed)?,
+            );
+        }
+        time
+    }
+}
+
 /// Client for the Ogmios instance trusted by the local signing policy.
 #[derive(Clone)]
 pub struct OgmiosTransactionEvaluator {
@@ -431,6 +466,25 @@ impl OgmiosTransactionEvaluator {
         } else {
             Ok(BatchStatus::ObserveOnly)
         }
+    }
+
+    pub(super) async fn compaction_clock(&self) -> Result<CompactionClock, Error> {
+        let start = self.query_ledger("queryNetwork/startTime", None).await?;
+        let system_start_ns = start
+            .as_str()
+            .and_then(|s| tendermint::Time::parse_from_rfc3339(s).ok())
+            .and_then(|t| u64::try_from(t.unix_timestamp_nanos()).ok())
+            .ok_or_else(|| Error::Query("invalid Ogmios network start time".into()))?;
+        let JsonValue::Array(eras) = self
+            .query_ledger("queryLedgerState/eraSummaries", None)
+            .await?
+        else {
+            return Err(Error::Query("invalid Ogmios era summaries".into()));
+        };
+        Ok(CompactionClock {
+            system_start_ns,
+            eras,
+        })
     }
 
     async fn query_ledger(
@@ -1254,6 +1308,36 @@ mod tests {
             }
         });
         (format!("http://{address}"), handle)
+    }
+
+    #[tokio::test]
+    async fn compaction_clock_uses_the_containing_era_and_rejects_unknown_slots() {
+        let (url, server) = mock_ledger(vec![
+            (
+                "queryNetwork/startTime",
+                serde_json::json!("1970-01-01T00:00:01Z"),
+            ),
+            (
+                "queryLedgerState/eraSummaries",
+                serde_json::json!([
+                    {"start":{"slot":0,"time":{"seconds":0}}, "end":{"slot":5},
+                     "parameters":{"slotLength":{"milliseconds":20000}}},
+                    {"start":{"slot":5,"time":{"seconds":100}}, "end":{"slot":10},
+                     "parameters":{"slotLength":{"milliseconds":500}}}
+                ]),
+            ),
+        ]);
+        let client = OgmiosTransactionEvaluator::new_with_security(&url, None, None).unwrap();
+        let mut clock = client.compaction_clock().await.unwrap();
+        server.join().unwrap();
+        assert_eq!(clock.unix_ns(4), Some(81_000_000_000));
+        assert_eq!(clock.unix_ns(5), Some(101_000_000_000));
+        assert_eq!(clock.unix_ns(6), Some(101_500_000_000));
+        assert_eq!(clock.unix_ns(10), None);
+        clock.eras[1]["end"] = JsonValue::Null;
+        assert_eq!(clock.unix_ns(u64::MAX), None);
+        clock.eras[1]["start"]["slot"] = 4.into();
+        assert_eq!(clock.unix_ns(4), None);
     }
 
     #[tokio::test]

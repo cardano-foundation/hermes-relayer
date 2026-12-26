@@ -620,11 +620,14 @@ impl CardanoChainEndpoint {
             }
         )?;
         if intent.is_funded_compaction() {
-            resolved_inputs.references = self
-                .input_resolver
-                .compaction_references(&unsigned_tx_bytes)
-                .await
-                .map_err(|e| Error::send_tx(e.to_string()))?;
+            let (references, clock) = tokio::try_join!(
+                self.input_resolver
+                    .compaction_references(&unsigned_tx_bytes),
+                self.transaction_evaluator.compaction_clock()
+            )
+            .map_err(|e| Error::send_tx(e.to_string()))?;
+            resolved_inputs.references = references;
+            resolved_inputs.compaction_clock = Some(clock);
         }
         if intent.is_transfer_admission() {
             validate_key_only_transaction(&unsigned_tx_bytes, &resolved_inputs).map_err(

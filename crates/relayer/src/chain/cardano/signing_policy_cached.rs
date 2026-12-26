@@ -626,7 +626,7 @@ mod tests {
             let resolved = ResolvedTransactionInputs {
                 regular: resolve("regular"),
                 collateral: resolve("collateral"),
-                references: BTreeMap::new(),
+                ..Default::default()
             };
             policy
                 .validate(
