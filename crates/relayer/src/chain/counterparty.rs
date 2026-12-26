@@ -160,14 +160,23 @@ pub fn channel_connection_client_no_checks(
     port_id: &PortId,
     channel_id: &ChannelId,
 ) -> Result<ChannelConnectionClient, Error> {
+    // This route lookup discards the proofs. Cardano can read all three
+    // records from one accepted block and bypass the latest-value cache.
+    let (height, proof) = match chain.config().map_err(Error::relayer)? {
+        crate::config::ChainConfig::Cardano(_) => (
+            QueryHeight::Specific(chain.query_latest_height().map_err(Error::relayer)?),
+            IncludeProof::No,
+        ),
+        _ => (QueryHeight::Latest, IncludeProof::Yes),
+    };
     let (channel_end, _) = chain
         .query_channel(
             QueryChannelRequest {
                 port_id: port_id.clone(),
                 channel_id: channel_id.clone(),
-                height: QueryHeight::Latest,
+                height,
             },
-            IncludeProof::Yes,
+            proof,
         )
         .map_err(Error::relayer)?;
 
@@ -188,7 +197,7 @@ pub fn channel_connection_client_no_checks(
         .query_connection(
             QueryConnectionRequest {
                 connection_id: connection_id.clone(),
-                height: QueryHeight::Latest,
+                height,
             },
             IncludeProof::No,
         )
@@ -199,7 +208,7 @@ pub fn channel_connection_client_no_checks(
         .query_client_state(
             QueryClientStateRequest {
                 client_id: client_id.clone(),
-                height: QueryHeight::Latest,
+                height,
             },
             IncludeProof::No,
         )
