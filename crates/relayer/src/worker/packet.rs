@@ -138,6 +138,25 @@ pub fn spawn_packet_worker<ChainA: ChainHandle, ChainB: ChainHandle>(
         )
     };
 
+    let discovery = link.lock().unwrap().a_to_b.separate_cardano_discovery();
+    match discovery {
+        Ok(Some((a_to_b, rx))) => {
+            let mut executor = Link { a_to_b };
+            let mut retry = VecDeque::new();
+            return spawn_background_task(span, Some(Duration::from_millis(200)), move || {
+                let result = executor
+                    .a_to_b
+                    .collect_cardano_events(&rx, &mut retry)
+                    .map_err(handle_link_error_in_task)
+                    .and_then(|_| handle_execute_schedule(&mut executor, &path, resubmit));
+                executor.a_to_b.finish_cardano_pass(!retry.is_empty());
+                result.map(|_| Next::Continue)
+            });
+        }
+        Err(error) => warn!(%error, "Using the shared packet worker after discovery setup failed"),
+        Ok(None) => {}
+    }
+
     spawn_background_task(span, Some(Duration::from_millis(1000)), move || {
         handle_execute_schedule(&mut link.lock().unwrap(), &path, resubmit)?;
         Ok(Next::Continue)
@@ -245,6 +264,10 @@ pub fn spawn_packet_cmd_worker<ChainA: ChainHandle, ChainB: ChainHandle>(
             }
 
             if idle_worker_timer > packet_cmd_worker_idle_timeout {
+                if link.lock().unwrap().a_to_b.cardano_executor_active() {
+                    idle_worker_timer = 0;
+                    return Ok(Next::Continue);
+                }
                 warn!("packet worker has been idle for more than {packet_cmd_worker_idle_timeout} blocks, aborting");
 
                 return Ok(Next::Abort);
@@ -409,6 +432,10 @@ pub fn spawn_clear_cmd_worker<ChainA: ChainHandle, ChainB: ChainHandle>(
             }
 
             if idle_worker_timer > clear_cmd_worker_idle_timeout {
+                if link.lock().unwrap().a_to_b.cardano_executor_active() {
+                    idle_worker_timer = 0;
+                    return Ok(Next::Continue);
+                }
                 warn!("clear worker has been idle for more than {clear_cmd_worker_idle_timeout} blocks, aborting");
 
                 return Ok(Next::Abort);
