@@ -914,3 +914,125 @@ fn acknowledgement_checks_are_bounded_per_snapshot_and_errors_are_retried() {
     assert_eq!(fixture.state.lock().unwrap().ack_queries.len(), 5);
     fixture.finish();
 }
+
+#[test]
+fn discovery_queues_live_and_recovered_events_while_the_executor_waits() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    fixture.state.lock().unwrap().pause_header = Some((started_tx, release_rx));
+    executor
+        .dst_operational_data
+        .push_back(operation(1, 8, false, Duration::ZERO));
+    let waiting = thread::spawn(move || {
+        executor.execute_schedule().unwrap();
+        executor
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for n in [2, 2, 3] {
+        fixture
+            .path
+            .events_to_operational_data(operation(n, 10, false, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    assert_eq!(rx.len(), 3);
+    assert!(!fixture.path.has_pending_work());
+    assert!(fixture.state.lock().unwrap().packets.is_empty());
+    release_tx.send(()).unwrap();
+    let mut executor = waiting.join().unwrap();
+    executor
+        .collect_cardano_events(&rx, &mut VecDeque::new())
+        .unwrap();
+    executor.execute_schedule().unwrap();
+    assert!(rx.is_empty());
+    assert_eq!(fixture.state.lock().unwrap().packets.len(), 3);
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn queued_groups_share_initial_checks_and_preserve_individual_proof_heights() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let mut retry = VecDeque::new();
+    for (seq, h, ack) in [(1, 8, true), (1, 10, false), (2, 11, true), (2, 11, true)] {
+        fixture
+            .path
+            .events_to_operational_data(operation(seq, h, ack, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert!(retry.is_empty());
+    assert_eq!(executor.dst_operational_data.len(), 3);
+    {
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(
+            state.ack_queries,
+            vec![vec![Sequence::from(1), Sequence::from(2)]]
+        );
+        assert_eq!(
+            state.queries,
+            vec![
+                (height(8), 1.into()),
+                (height(10), 1.into()),
+                (height(11), 2.into())
+            ]
+        );
+    }
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn failed_shared_acknowledgement_query_still_prepares_the_receive() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let mut retry = VecDeque::new();
+    for (seq, ack) in [(1, true), (2, false)] {
+        fixture
+            .path
+            .events_to_operational_data(operation(seq, 10, ack, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    fixture.state.lock().unwrap().fail_acks = true;
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(executor.dst_operational_data.len(), 1);
+    assert_eq!(
+        fixture.state.lock().unwrap().queries,
+        vec![(height(10), 2.into())]
+    );
+    fixture.state.lock().unwrap().fail_acks = false;
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert!(retry.is_empty());
+    assert_eq!(executor.dst_operational_data.len(), 2);
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn discovery_stays_active_through_queue_handoff_and_retries() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    assert!(!fixture.path.cardano_executor_active());
+    fixture
+        .path
+        .events_to_operational_data(operation(1, 8, true, Duration::ZERO).into_events())
+        .unwrap();
+    assert!(fixture.path.cardano_executor_active());
+    executor
+        .collect_cardano_events(&rx, &mut VecDeque::new())
+        .unwrap();
+    assert!(rx.is_empty());
+    assert!(fixture.path.cardano_executor_active());
+    executor.finish_cardano_pass(false);
+    assert!(fixture.path.cardano_executor_active());
+    executor.execute_schedule().unwrap();
+    executor.finish_cardano_pass(true);
+    assert!(fixture.path.cardano_executor_active());
+    executor.finish_cardano_pass(false);
+    assert!(!fixture.path.cardano_executor_active());
+    drop(executor);
+    fixture.finish();
+}

@@ -2,6 +2,10 @@ use alloc::collections::BTreeMap as HashMap;
 use alloc::collections::{BTreeSet, VecDeque};
 use ibc_relayer_types::core::ics04_channel::packet::Sequence;
 use std::ops::Sub;
+use std::sync::{
+    atomic::{AtomicBool, Ordering as AtomicOrdering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use ibc_proto::google::protobuf::Any;
@@ -159,6 +163,11 @@ struct PacketChecks {
     closed: Option<bool>,
 }
 
+struct PacketSnapshot {
+    status: ChainStatus,
+    checks: PacketChecks,
+}
+
 struct SourceSubmission {
     operation: OperationalData,
     reply: crossbeam_channel::Receiver<Result<AsyncReply, LinkError>>,
@@ -184,6 +193,8 @@ pub struct RelayPath<ChainA: ChainHandle, ChainB: ChainHandle> {
     // Toggle for the transaction confirmation mechanism.
     confirm_txes: bool,
     source_submission: Option<SourceSubmission>,
+    discovery: Option<crossbeam_channel::Sender<TrackedEvents>>,
+    cardano_activity: Option<Arc<AtomicBool>>,
     independent_source_submission: bool,
 
     // Stores pending (i.e., unconfirmed) operational data.
@@ -244,6 +255,8 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             );
         Ok(Self {
             source_submission: None,
+            discovery: None,
+            cardano_activity: None,
             independent_source_submission,
             channel,
             refresh_cardano_route,
@@ -786,6 +799,133 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         self.events_to_operational_data(events)
     }
 
+    /// Only the background worker splits discovery from submission. The
+    /// original link filters live events and scans for missed packets. The
+    /// executor owns all proof, timeout, submission and confirmation state.
+    pub(crate) fn separate_cardano_discovery(
+        &mut self,
+    ) -> Result<Option<(Self, crossbeam_channel::Receiver<TrackedEvents>)>, LinkError> {
+        if !self.preserve_packet_origin() || !self.channel.connection_delay.is_zero() {
+            return Ok(None);
+        }
+        let mut executor = self.new_worker_path()?;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let active = Arc::new(AtomicBool::new(false));
+        executor.cardano_activity = Some(active.clone());
+        self.cardano_activity = Some(active);
+        self.discovery = Some(tx);
+        Ok(Some((executor, rx)))
+    }
+
+    // A long confirmation wait can look idle to the command workers even
+    // while the separate executor is draining or retrying a batch.
+    pub(crate) fn cardano_executor_active(&self) -> bool {
+        self.discovery.as_ref().is_some_and(|tx| !tx.is_empty())
+            || self
+                .cardano_activity
+                .as_ref()
+                .is_some_and(|active| active.load(AtomicOrdering::Acquire))
+    }
+
+    pub(crate) fn finish_cardano_pass(&self, retry_pending: bool) {
+        if let Some(active) = &self.cardano_activity {
+            active.store(
+                retry_pending || self.has_pending_work(),
+                AtomicOrdering::Release,
+            );
+        }
+    }
+
+    fn new_worker_path(&self) -> Result<Self, LinkError> {
+        Self::new(
+            self.channel.clone(),
+            self.confirm_txes,
+            LinkParameters {
+                src_port_id: self.src_port_id().clone(),
+                src_channel_id: self.src_channel_id().clone(),
+                max_memo_size: self.max_memo_size,
+                max_receiver_size: self.max_receiver_size,
+                exclude_src_sequences: self.exclude_src_sequences.clone(),
+            },
+        )
+    }
+
+    /// Read a bounded snapshot so that ongoing arrivals cannot defer dispatch.
+    /// A live event and a recovery scan often describe the same transfer.
+    pub(crate) fn collect_cardano_events(
+        &mut self,
+        rx: &crossbeam_channel::Receiver<TrackedEvents>,
+        retry: &mut VecDeque<TrackedEvents>,
+    ) -> Result<(), LinkError> {
+        if retry.is_empty() && rx.is_empty() {
+            return Ok(());
+        }
+        // Publish before draining so there is no apparent idle gap at handoff.
+        if let Some(active) = &self.cardano_activity {
+            active.store(true, AtomicOrdering::Release);
+        }
+        self.refresh_channel_route()?;
+        let mut seen = HashMap::new();
+        let mut groups = Vec::new();
+        retry.extend(rx.try_iter().take(rx.len().min(32)));
+        for _ in 0..retry.len().min(32) {
+            let mut group = retry.pop_front().expect("bounded snapshot");
+            group.events.retain(|item| {
+                let key = match &item.event {
+                    IbcEvent::SendPacket(event) => (false, event.packet.sequence),
+                    IbcEvent::WriteAcknowledgement(event) => (true, event.packet.sequence),
+                    _ => return true,
+                };
+                if seen.get(&key) == Some(&item.event) {
+                    return false;
+                }
+                seen.insert(key, item.event.clone());
+                true
+            });
+            if !group.is_empty() {
+                groups.push(group);
+            }
+        }
+
+        // Each event group keeps its own Cosmos proof height. Only the initial
+        // destination checks are shared. The schedule is refreshed before relay.
+        let snapshot = if groups.len() > 1
+            && self.channel.connection_delay.is_zero()
+            && self.preserve_packet_origin()
+            && groups.iter().flat_map(TrackedEvents::events).all(|item| {
+                matches!(
+                    item.event,
+                    IbcEvent::SendPacket(_) | IbcEvent::WriteAcknowledgement(_)
+                )
+            }) {
+            // If one provider query fails, retry independently so an unrelated
+            // receive can still progress while acknowledgement queries fail.
+            self.packet_snapshot(groups.iter().flat_map(TrackedEvents::events))
+                .inspect(|_| {
+                    debug!(
+                        groups = groups.len(),
+                        "Sharing Cardano packet checks across event groups"
+                    )
+                })
+                .inspect_err(|err| warn!(%err, "Retrying Cardano packet checks separately"))
+                .ok()
+        } else {
+            None
+        };
+        let mut groups = groups.into_iter();
+        while let Some(group) = groups.next() {
+            if let Err(err) = self.schedule_events(&group, snapshot.as_ref()) {
+                if !err.is_retryable_preparation() {
+                    retry.extend(groups);
+                    return Err(err);
+                }
+                warn!(%err, "Retrying packet preparation without blocking other batches");
+                retry.push_back(group);
+            }
+        }
+        Ok(())
+    }
+
     /// Produces and schedules operational data for this relaying path based on the input events.
     pub(crate) fn events_to_operational_data(
         &self,
@@ -793,7 +933,23 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     ) -> Result<(), LinkError> {
         // Obtain the operational data for the source chain (mostly timeout packets) and for the
         // destination chain (e.g., receive packet messages).
-        let (src_opt, dst_opt) = self.generate_operational_data(events)?;
+        if let Some(tx) = &self.discovery {
+            if !events.is_empty() {
+                tx.send(events).map_err(|_| {
+                    LinkError::channel_route("Cardano packet executor stopped".into())
+                })?;
+            }
+            return Ok(());
+        }
+        self.schedule_events(&events, None)
+    }
+
+    fn schedule_events(
+        &self,
+        events: &TrackedEvents,
+        snapshot: Option<&PacketSnapshot>,
+    ) -> Result<(), LinkError> {
+        let (src_opt, dst_opt) = self.generate_with_snapshot(events, snapshot)?;
 
         if let Some(src_od) = src_opt {
             self.schedule_operational_data(src_od)?;
@@ -817,6 +973,26 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         &self,
         events: TrackedEvents,
     ) -> Result<(Option<OperationalData>, Option<OperationalData>), LinkError> {
+        self.generate_with_snapshot(&events, None)
+    }
+
+    fn packet_snapshot<'a>(
+        &self,
+        input: impl Iterator<Item = &'a IbcEventWithHeight>,
+    ) -> Result<PacketSnapshot, LinkError> {
+        let status = self
+            .dst_chain()
+            .query_application_status()
+            .map_err(|e| LinkError::query(self.dst_chain().id(), e))?;
+        let checks = self.packet_checks(input, Some(status.height))?;
+        Ok(PacketSnapshot { status, checks })
+    }
+
+    fn generate_with_snapshot(
+        &self,
+        events: &TrackedEvents,
+        snapshot: Option<&PacketSnapshot>,
+    ) -> Result<(Option<OperationalData>, Option<OperationalData>), LinkError> {
         let _span = span!(
             Level::ERROR,
             "generate_operational_data",
@@ -830,11 +1006,17 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             Some(ev) => events.query_height.unwrap_or(ev.height),
         };
 
-        let dst_latest_info = self
-            .dst_chain()
-            .query_application_status()
-            .map_err(|e| LinkError::query(self.dst_chain().id(), e))?;
-
+        let local;
+        let PacketSnapshot {
+            status: dst_latest_info,
+            checks,
+        } = match snapshot {
+            Some(shared) => shared,
+            None => {
+                local = self.packet_snapshot(input.iter())?;
+                &local
+            }
+        };
         let dst_latest_height = dst_latest_info.height;
 
         // Operational data targeting the source chain (e.g., Timeout packets)
@@ -853,7 +1035,6 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             self.channel.connection_delay,
         );
 
-        let checks = self.packet_checks(input.iter(), Some(dst_latest_info.height))?;
         for event_with_height in input {
             trace!(event = %event_with_height, "processing event");
 
@@ -911,7 +1092,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     } else {
                         self.build_recv_or_timeout_from_send_packet_event(
                             event,
-                            &dst_latest_info,
+                            dst_latest_info,
                             checks.closed,
                             events.query_height.unwrap_or(event_with_height.height),
                         )?
@@ -923,7 +1104,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                         .map_or_else(|| self.channel_closed(QueryHeight::Latest), Ok)?
                     {
                         (None, None)
-                    } else if self.write_ack_event_handled(event, &checks)? {
+                    } else if self.write_ack_event_handled(event, checks)? {
                         debug!(
                             ?event,
                             "WriteAcknowledgement event has already been handled"
@@ -2173,17 +2354,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             remainder.batch = remaining;
             self.src_operational_data.push_front(remainder);
         }
-        let mut worker = Self::new(
-            self.channel.clone(),
-            self.confirm_txes,
-            LinkParameters {
-                src_port_id: self.src_port_id().clone(),
-                src_channel_id: self.src_channel_id().clone(),
-                max_memo_size: self.max_memo_size,
-                max_receiver_size: self.max_receiver_size,
-                exclude_src_sequences: self.exclude_src_sequences.clone(),
-            },
-        )?;
+        let mut worker = self.new_worker_path()?;
         let (sender, reply) = crossbeam_channel::bounded(1);
         let submitted = operation.clone();
         let span = tracing::Span::current();
