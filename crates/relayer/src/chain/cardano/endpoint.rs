@@ -183,6 +183,19 @@ fn gateway_query_height(query_height: QueryHeight) -> Option<ICSHeight> {
     }
 }
 
+// Archived state may need a historical tree even for a read without a proof.
+// Leave explicit heights and the proof-producing path unchanged.
+fn consensus_query_height(
+    requested: QueryHeight,
+    proof: IncludeProof,
+    accepted: impl FnOnce() -> Result<ICSHeight, Error>,
+) -> Result<Option<ICSHeight>, Error> {
+    match (requested, proof) {
+        (QueryHeight::Latest, IncludeProof::No) => accepted().map(Some),
+        _ => Ok(gateway_query_height(requested)),
+    }
+}
+
 async fn packet_acknowledgements_from_gateway(
     gateway: &GatewayClient,
     request: QueryPacketAcknowledgementsRequest,
@@ -2441,7 +2454,11 @@ impl ChainEndpoint for CardanoChainEndpoint {
             request.client_id,
             request.consensus_height
         );
-        let gateway_height = gateway_query_height(request.query_height);
+        let gateway_height = consensus_query_height(request.query_height, include_proof, || {
+            self.rt
+                .block_on(self.gateway_client.query_latest_height())
+                .map_err(|e| Error::query(e.to_string()))
+        })?;
 
         let response = self
             .rt
@@ -2497,64 +2514,34 @@ impl ChainEndpoint for CardanoChainEndpoint {
             request.client_id
         );
 
-        self.rt.block_on(async {
-            let grpc_request: ibc_proto::ibc::core::client::v1::QueryConsensusStateHeightsRequest =
-                request.clone().into();
+        let consensus_state_heights = self
+            .rt
+            .block_on(
+                self.gateway_client
+                    .query_consensus_state_heights(request.into()),
+            )
+            .map_err(|e| Error::query(e.to_string()))?
+            .consensus_state_heights;
 
-            let heights_response = self
-                .gateway_client
-                .query_consensus_state_heights(grpc_request)
-                .await;
+        let mut heights: Vec<_> = consensus_state_heights
+            .into_iter()
+            .filter_map(|h| {
+                ICSHeight::new(h.revision_number, h.revision_height)
+                    .map_err(|e| {
+                        tracing::warn!(
+                            "Failed to parse consensus state height {}-{}: {}",
+                            h.revision_number,
+                            h.revision_height,
+                            e
+                        );
+                    })
+                    .ok()
+            })
+            .collect();
 
-            let consensus_state_heights = match heights_response {
-                Ok(res) => res.consensus_state_heights,
-                Err(heights_err) => {
-                    // Some chains do not implement `ConsensusStateHeights`; fall back to
-                    // `ConsensusStates` and extract the heights.
-                    let states_request: ibc_proto::ibc::core::client::v1::QueryConsensusStatesRequest =
-                        ibc_proto::ibc::core::client::v1::QueryConsensusStatesRequest {
-                            client_id: request.client_id.to_string(),
-                            pagination: request.pagination.map(|p| p.into()),
-                        };
+        heights.sort_unstable();
 
-                    let states = self
-                        .gateway_client
-                        .query_consensus_states(states_request)
-                        .await
-                        .map_err(|states_err| {
-                            Error::query(format!(
-                                "Failed to query consensus state heights ({heights_err}) and fallback consensus states ({states_err})"
-                            ))
-                        })?;
-
-                    states
-                        .consensus_states
-                        .into_iter()
-                        .filter_map(|cs| cs.height)
-                        .collect()
-                }
-            };
-
-            let mut heights: Vec<_> = consensus_state_heights
-                .into_iter()
-                .filter_map(|h| {
-                    ICSHeight::new(h.revision_number, h.revision_height)
-                        .map_err(|e| {
-                            tracing::warn!(
-                                "Failed to parse consensus state height {}-{}: {}",
-                                h.revision_number,
-                                h.revision_height,
-                                e
-                            );
-                        })
-                        .ok()
-                })
-                .collect();
-
-            heights.sort_unstable();
-
-            Ok(heights)
-        })
+        Ok(heights)
     }
 
     fn query_upgraded_client_state(
@@ -5568,6 +5555,32 @@ mod tests {
         assert!(message.contains("latest-height probe is required"));
         assert!(message.contains("client-states probe also failed"));
         assert!(message.contains("client states unavailable"));
+    }
+
+    #[test]
+    fn only_latest_consensus_reads_without_proofs_need_the_accepted_height() {
+        let accepted = height(6357);
+        assert_eq!(
+            consensus_query_height(QueryHeight::Latest, IncludeProof::No, || Ok(accepted)).unwrap(),
+            Some(accepted)
+        );
+        assert!(
+            consensus_query_height(QueryHeight::Latest, IncludeProof::No, || {
+                Err(Error::query("height unavailable".into()))
+            })
+            .is_err()
+        );
+        for proof in [IncludeProof::Yes, IncludeProof::No] {
+            assert_eq!(
+                consensus_query_height(QueryHeight::Specific(height(123)), proof, || panic!())
+                    .unwrap(),
+                Some(height(123))
+            );
+        }
+        assert_eq!(
+            consensus_query_height(QueryHeight::Latest, IncludeProof::Yes, || panic!()).unwrap(),
+            None
+        );
     }
 
     #[test]
