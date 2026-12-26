@@ -1438,15 +1438,23 @@ impl CardanoChainEndpoint {
         &self,
         included_height: ICSHeight,
     ) -> Result<ICSHeight, Error> {
-        let poll_interval = self.config.accepted_height_poll_interval;
-        let timeout = self.config.accepted_height_timeout;
-        let log_interval = self.config.accepted_height_wait_log_interval;
+        Self::poll_accepted_height(&self.gateway_client, &self.config, included_height).await
+    }
+
+    async fn poll_accepted_height(
+        client: &GatewayClient,
+        config: &CardanoConfig,
+        included_height: ICSHeight,
+    ) -> Result<ICSHeight, Error> {
+        let poll_interval = config.accepted_height_poll_interval;
+        let timeout = config.accepted_height_timeout;
+        let log_interval = config.accepted_height_wait_log_interval;
         let start = tokio::time::Instant::now();
         let mut last_logged_elapsed = std::time::Duration::from_secs(0);
         let mut last_latest_height: Option<u64> = None;
 
         loop {
-            let latest = match self.gateway_client.query_latest_height().await {
+            let latest = match client.query_latest_height().await {
                 Ok(latest) => latest,
                 Err(e) => {
                     let elapsed = start.elapsed();
@@ -1531,6 +1539,119 @@ impl CardanoChainEndpoint {
             last_latest_height = Some(latest_height);
             tokio::time::sleep(poll_interval).await;
         }
+    }
+
+    fn committed_events(
+        tx_response: TxSubmitResponse,
+        event_height: ICSHeight,
+    ) -> Result<Vec<IbcEventWithHeight>, Error> {
+        let tx_hash = tx_response.tx_hash.clone();
+        let event_count = tx_response.events.len();
+
+        if event_count == 0 {
+            tracing::warn!("Transaction {} produced no gateway events", tx_hash);
+        } else {
+            tracing::info!(
+                "Transaction {} produced {} gateway events",
+                tx_hash,
+                event_count
+            );
+            tracing::debug!(
+                "Gateway events for {}: {:?}",
+                tx_hash,
+                tx_response
+                    .events
+                    .iter()
+                    .map(|event| event.event_type.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Log all events for debugging
+        for event in &tx_response.events {
+            tracing::debug!(
+                "Gateway event: type={} attributes={:?}",
+                event.event_type,
+                event.attributes
+            );
+        }
+
+        // Convert custom IbcEvent to proto Event format for parsing
+        let proto_events: Vec<super::generated::ibc::cardano::v1::Event> = tx_response
+            .events
+            .into_iter()
+            .map(|e| super::generated::ibc::cardano::v1::Event {
+                r#type: e.event_type,
+                attributes: e
+                    .attributes
+                    .into_iter()
+                    .map(
+                        |(k, v)| super::generated::ibc::cardano::v1::EventAttribute {
+                            key: k,
+                            value: v,
+                        },
+                    )
+                    .collect(),
+            })
+            .collect();
+
+        // Parse Gateway events into Hermes IbcEvent types
+        let parsed_events =
+            super::event_parser::parse_events(proto_events, event_height).map_err(|e| {
+                tracing::warn!(
+                    "Failed to parse IBC events from transaction {} at {}: {}",
+                    tx_hash,
+                    event_height,
+                    e
+                );
+                Error::send_tx(format!("Failed to parse events: {}", e))
+            })?;
+
+        if parsed_events.is_empty() {
+            tracing::warn!(
+                "Parsed 0 IBC events from transaction {} at {}",
+                tx_hash,
+                event_height
+            );
+        } else {
+            tracing::info!(
+                "Parsed {} IBC events from transaction {}",
+                parsed_events.len(),
+                tx_hash
+            );
+        }
+
+        // Wrap events with height
+        let events_with_height: Vec<IbcEventWithHeight> = parsed_events
+            .into_iter()
+            .map(|event| IbcEventWithHeight::new(event, event_height))
+            .collect();
+
+        // Add parsed events to result
+        Ok(events_with_height)
+    }
+
+    fn confirm_included_update<F, Fut>(
+        runtime: &tokio::runtime::Handle,
+        reply: crate::chain::handle::ReplyTo<Vec<IbcEventWithHeight>>,
+        response: TxSubmitResponse,
+        intent: SigningIntent,
+        wait: F,
+    ) where
+        F: FnOnce(ICSHeight) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<ICSHeight, Error>> + Send,
+    {
+        use tracing::Instrument;
+        runtime.spawn(
+            async move {
+                let result = SubmissionMode::Commit
+                    .confirmation_height(&response, &intent, wait)
+                    .await
+                    .and_then(|height| Self::committed_events(response, height));
+                let _ = reply.send(result);
+            }
+            .in_current_span(),
+        );
     }
 }
 
@@ -1812,6 +1933,46 @@ impl ChainEndpoint for CardanoChainEndpoint {
         Self::bootstrap(ChainConfig::Cardano(self.config.clone()), self.rt.clone()).map(Some)
     }
 
+    fn submit_packet_commit(
+        &mut self,
+        tracked: TrackedMsgs,
+        reply: crate::chain::handle::ReplyTo<Vec<IbcEventWithHeight>>,
+    ) {
+        // Keep staged transactions, signing and inclusion on the one writer.
+        // Only read-only polling can overlap the next transaction. The caller
+        // rechecks that this exact consensus root survived before using it.
+        if let [msg] = tracked.msgs.as_slice() {
+            if msg.type_url == "/ibc.core.client.v1.MsgUpdateClient" {
+                match self
+                    .rt
+                    .block_on(self.submit_ibc_message_until_final(&msg.type_url, &msg.value))
+                {
+                    Ok(Some((response, intent))) => {
+                        let client = self.gateway_client.clone();
+                        let config = self.config.clone();
+                        Self::confirm_included_update(
+                            self.rt.handle(),
+                            reply,
+                            response,
+                            intent,
+                            move |height| async move {
+                                Self::poll_accepted_height(&client, &config, height).await
+                            },
+                        );
+                    }
+                    Ok(None) => {
+                        let _ = reply.send(Ok(vec![]));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+                return;
+            }
+        }
+        let _ = reply.send(self.send_messages_and_wait_commit(tracked));
+    }
+
     fn send_messages_and_wait_commit(
         &mut self,
         mut tracked_msgs: TrackedMsgs,
@@ -1919,89 +2080,7 @@ impl ChainEndpoint for CardanoChainEndpoint {
                 };
                 message_index += consumed;
 
-                let tx_hash = tx_response.tx_hash.clone();
-                let event_count = tx_response.events.len();
-
-                if event_count == 0 {
-                    tracing::warn!("Transaction {} produced no gateway events", tx_hash);
-                } else {
-                    tracing::info!(
-                        "Transaction {} produced {} gateway events",
-                        tx_hash,
-                        event_count
-                    );
-                    tracing::debug!(
-                        "Gateway events for {}: {:?}",
-                        tx_hash,
-                        tx_response
-                            .events
-                            .iter()
-                            .map(|event| event.event_type.as_str())
-                            .collect::<Vec<_>>()
-                    );
-                }
-
-                // Log all events for debugging
-                for event in &tx_response.events {
-                    tracing::debug!(
-                        "Gateway event: type={} attributes={:?}",
-                        event.event_type,
-                        event.attributes
-                    );
-                }
-
-                // Convert custom IbcEvent to proto Event format for parsing
-                let proto_events: Vec<super::generated::ibc::cardano::v1::Event> = tx_response
-                    .events
-                    .into_iter()
-                    .map(|e| super::generated::ibc::cardano::v1::Event {
-                        r#type: e.event_type,
-                        attributes: e
-                            .attributes
-                            .into_iter()
-                            .map(
-                                |(k, v)| super::generated::ibc::cardano::v1::EventAttribute {
-                                    key: k,
-                                    value: v,
-                                },
-                            )
-                            .collect(),
-                    })
-                    .collect();
-
-                // Parse Gateway events into Hermes IbcEvent types
-                let parsed_events = super::event_parser::parse_events(proto_events, event_height)
-                    .map_err(|e| {
-                    tracing::warn!(
-                        "Failed to parse IBC events from transaction {} at {}: {}",
-                        tx_hash,
-                        event_height,
-                        e
-                    );
-                    Error::send_tx(format!("Failed to parse events: {}", e))
-                })?;
-
-                if parsed_events.is_empty() {
-                    tracing::warn!(
-                        "Parsed 0 IBC events from transaction {} at {}",
-                        tx_hash,
-                        event_height
-                    );
-                } else {
-                    tracing::info!(
-                        "Parsed {} IBC events from transaction {}",
-                        parsed_events.len(),
-                        tx_hash
-                    );
-                }
-
-                // Wrap events with height
-                let events_with_height: Vec<IbcEventWithHeight> = parsed_events
-                    .into_iter()
-                    .map(|event| IbcEventWithHeight::new(event, event_height))
-                    .collect();
-
-                // Add parsed events to result
+                let events_with_height = Self::committed_events(tx_response, event_height)?;
                 all_events.extend(events_with_height);
             }
 
@@ -4727,6 +4806,57 @@ mod tests {
                 .await;
             assert!(result.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_second_included_update_can_confirm_without_releasing_the_first_caller() {
+        use super::super::generated::ibc::core::client::v1::MsgUpdateClient;
+        use prost::Message;
+        let update = MsgUpdateClient {
+            client_id: "07-tendermint-0".into(),
+            signer: packet_signer(),
+            ..Default::default()
+        };
+        let intent = || {
+            SigningIntent::ibc(
+                "/ibc.core.client.v1.MsgUpdateClient",
+                &update.encode_to_vec(),
+                &update.signer,
+                0,
+            )
+            .unwrap()
+        };
+        let handle = tokio::runtime::Handle::current();
+        let (first, first_done) = crate::chain::handle::reply_channel();
+        let (second, second_done) = crate::chain::handle::reply_channel();
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        CardanoChainEndpoint::confirm_included_update(
+            &handle,
+            first,
+            submitted_at(Some(height(42))),
+            intent(),
+            move |included| async move {
+                assert_eq!(included, height(42));
+                blocked.await.unwrap();
+                Err(Error::query("acceptance timed out".into()))
+            },
+        );
+        CardanoChainEndpoint::confirm_included_update(
+            &handle,
+            second,
+            submitted_at(Some(height(44))),
+            intent(),
+            |included| async move {
+                assert_eq!(included, height(44));
+                Ok(height(68))
+            },
+        );
+        tokio::task::yield_now().await;
+        assert!(second_done.try_recv().unwrap().is_ok());
+        assert!(first_done.is_empty());
+        release.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert!(first_done.try_recv().unwrap().is_err());
     }
 
     #[tokio::test]
