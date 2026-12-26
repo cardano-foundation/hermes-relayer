@@ -694,9 +694,13 @@ fn acknowledgement_entries_are_packed_after_reproving_to_a_common_height() {
     fixture.path.reuse_cardano_proof_heights(&mut ready);
     let packed = fixture.path.pack_cardano_acknowledgements(ready);
     assert_eq!(packed.len(), 2);
-    assert_eq!(packed[0].batch.len(), 3);
-    assert_eq!(packed[1].batch.len(), 1);
-    assert!(packed[0].batch.iter().all(|transit| matches!(
+    assert_eq!(packed[0].batch.len(), 1);
+    assert!(matches!(
+        packed[0].batch[0].event_with_height.event,
+        IbcEvent::SendPacket(_)
+    ));
+    assert_eq!(packed[1].batch.len(), 3);
+    assert!(packed[1].batch.iter().all(|transit| matches!(
         transit.event_with_height.event,
         IbcEvent::WriteAcknowledgement(_)
     )));
@@ -1035,4 +1039,151 @@ fn discovery_stays_active_through_queue_handoff_and_retries() {
     assert!(!fixture.path.cardano_executor_active());
     drop(executor);
     fixture.finish();
+}
+
+#[test]
+fn a_newer_pending_update_defers_only_the_uncovered_packets() {
+    let fixture = Fixture::new();
+    let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    fixture.state.lock().unwrap().pause_header = Some((started_tx, release_rx));
+    let client = fixture.path.restore_dst_client();
+    let updater = thread::spawn(move || client.wait_and_build_update_client_for_proof(height(35)));
+    assert_eq!(
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        height(35)
+    );
+    let older = operation(2, 4, true, Duration::ZERO);
+    let stale = operation(1, 20, false, Duration::ZERO);
+    assert!(!fixture.path.newer_update_pending(&older));
+    assert!(fixture.path.newer_update_pending(&stale));
+    assert!(!fixture
+        .path
+        .newer_update_pending(&operation(3, 38, false, Duration::ZERO)));
+    let mut ready = VecDeque::from([stale, older]);
+    fixture.path.reuse_cardano_proof_heights(&mut ready);
+    assert_eq!(ready[0].proofs_height, height(4));
+    assert_eq!(ready[1].proofs_height, height(34));
+    assert!(fixture.state.lock().unwrap().packets.is_empty());
+    release_tx.send(()).unwrap();
+    updater.join().unwrap().unwrap();
+    fixture
+        .path
+        .execute_schedule_for_target_chain(ready.into_iter(), OperationalDataTarget::Destination)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    assert_eq!(fixture.state.lock().unwrap().updates, vec![height(35)]);
+    assert_eq!(fixture.state.lock().unwrap().packets.len(), 2);
+    fixture.finish();
+}
+
+#[test]
+fn a_busy_path_can_start_the_next_root_without_submitting_a_packet() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    fixture.state.lock().unwrap().pause_header = Some((started_tx, release_rx));
+    let client = fixture.path.restore_dst_client();
+    let first = thread::spawn(move || client.wait_and_build_update_client_for_proof(height(15)));
+    assert_eq!(
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        height(15)
+    );
+    let (next_tx, next_rx) = crossbeam_channel::bounded(1);
+    let (finish_tx, finish_rx) = crossbeam_channel::bounded(1);
+    fixture.state.lock().unwrap().pause_header = Some((next_tx, finish_rx));
+    let item = operation(2, 20, false, Duration::ZERO);
+    fixture
+        .path
+        .update_schedule(EventBatch {
+            chain_id: fixture.path.src_chain().id(),
+            height: height(20),
+            tracking_id: item.tracking_id,
+            events: item.into_events().events,
+        })
+        .unwrap();
+    assert_eq!(
+        next_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        height(40)
+    );
+    assert_eq!(rx.len(), 1);
+    assert!(fixture.state.lock().unwrap().packets.is_empty());
+    release_tx.send(()).unwrap();
+    first.join().unwrap().unwrap();
+    finish_tx.send(()).unwrap();
+    executor
+        .collect_cardano_events(&rx, &mut VecDeque::new())
+        .unwrap();
+    executor.execute_schedule().unwrap();
+    assert_eq!(
+        fixture.state.lock().unwrap().updates,
+        vec![height(15), height(40)]
+    );
+    assert_eq!(fixture.state.lock().unwrap().packets.len(), 1);
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn an_invalid_or_already_covered_hint_does_not_spend_an_update() {
+    let mut fixture = Fixture::new();
+    for (event_height, ack, wrong_leaf) in [(4, false, false), (18, true, false), (19, false, true)]
+    {
+        fixture.state.lock().unwrap().wrong_leaf = wrong_leaf;
+        fixture
+            .path
+            .prepare_receive_root(
+                operation(1, event_height, ack, Duration::ZERO)
+                    .batch
+                    .remove(0)
+                    .event_with_height,
+            )
+            .unwrap();
+    }
+    assert!(fixture.state.lock().unwrap().updates.is_empty());
+    fixture.finish();
+}
+
+#[test]
+fn acknowledgement_query_failure_keeps_the_batch_for_retry() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let mut op = operation(1, 8, true, Duration::ZERO);
+    op.batch.extend(operation(2, 8, true, Duration::ZERO).batch);
+    fixture
+        .path
+        .events_to_operational_data(op.into_events())
+        .unwrap();
+    let mut retry = VecDeque::new();
+    fixture.state.lock().unwrap().fail_acks = true;
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert_eq!(retry.len(), 1);
+    assert!(!executor.has_pending_work());
+    fixture.state.lock().unwrap().fail_acks = false;
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert!(retry.is_empty());
+    executor.execute_schedule().unwrap();
+    assert_eq!(fixture.state.lock().unwrap().packets[0].len(), 2);
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn newer_send_can_supersede_a_hint_without_losing_packets() {
+    let (packets, pending) = crossbeam_channel::unbounded();
+    let (next_receive, hints) = crossbeam_channel::bounded(1);
+    let discovery = CardanoDiscovery {
+        packets,
+        next_receive,
+        queued: hints.clone(),
+    };
+    for (id, h) in [(1, 1625), (2, 1725), (3, 1650)] {
+        let batch = operation(id, h, false, Duration::ZERO).into_events();
+        discovery.suggest_root(batch.events()[0].clone());
+        discovery.packets.send(batch).unwrap();
+    }
+    assert_eq!(hints.try_recv().unwrap().height, height(1725));
+    assert!(hints.is_empty());
+    assert_eq!(pending.try_iter().count(), 3);
 }
