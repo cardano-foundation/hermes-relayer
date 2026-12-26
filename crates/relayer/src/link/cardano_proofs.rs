@@ -235,8 +235,10 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         }
 
         rebuilt.batch.clear();
-        let pending =
-            self.cardano_unreceived(operation.batch.iter().map(|msg| &msg.event_with_height))?;
+        let checks = self.packet_checks(
+            operation.batch.iter().map(|msg| &msg.event_with_height),
+            None,
+        )?;
 
         for transit in &operation.batch {
             let (value, proof, expected) = match &transit.event_with_height.event {
@@ -247,7 +249,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     {
                         return Ok(None);
                     }
-                    if self.send_packet_event_handled(event, pending.as_ref())? {
+                    if self.send_packet_event_handled(event, checks.receives.as_ref())? {
                         if !cardano_source && self.unordered_channel() {
                             continue;
                         }
@@ -268,7 +270,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     (value, proof, packet_commitment(&event.packet))
                 }
                 IbcEvent::WriteAcknowledgement(event) => {
-                    if self.write_ack_event_handled(event)? {
+                    if self.write_ack_event_handled(event, &checks)? {
                         if !cardano_source && self.unordered_channel() {
                             continue;
                         }

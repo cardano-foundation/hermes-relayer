@@ -78,6 +78,9 @@ fn operation(sequence: u64, event_height: u64, ack: bool, delay: Duration) -> Op
 struct State {
     retained: BTreeMap<Height, u64>,
     missing: BTreeSet<(u64, u64)>,
+    ack_queries: Vec<Vec<Sequence>>,
+    channel_queries: usize,
+    fail_acks: bool,
     unavailable_proofs: bool,
     wrong_leaf: bool,
     discovery_fails: bool,
@@ -99,6 +102,9 @@ impl Default for State {
         Self {
             retained: BTreeMap::from([(height(5), 90)]),
             missing: BTreeSet::new(),
+            ack_queries: vec![],
+            channel_queries: 0,
+            fail_acks: false,
             unavailable_proofs: false,
             wrong_leaf: false,
             discovery_fails: false,
@@ -195,6 +201,7 @@ fn runtime(
                         .unwrap();
                 }
                 ChainRequest::QueryChannel { reply_to, .. } => {
+                    state.channel_queries += 1;
                     use ibc_relayer_types::core::ics04_channel::channel::{
                         Counterparty, UpgradeState,
                     };
@@ -243,7 +250,14 @@ fn runtime(
                         .unwrap();
                 }
                 ChainRequest::QueryUnreceivedAcknowledgement { request, reply_to } => {
-                    reply_to.send(Ok(request.packet_ack_sequences)).unwrap();
+                    state.ack_queries.push(request.packet_ack_sequences.clone());
+                    reply_to
+                        .send(if state.fail_acks {
+                            Err(Error::query("unavailable".into()))
+                        } else {
+                            Ok(request.packet_ack_sequences)
+                        })
+                        .unwrap();
                 }
                 ChainRequest::QueryPacketCommitment {
                     request,
@@ -868,5 +882,35 @@ fn later_packets_do_not_block_reuse_of_a_retained_root() {
         fixture.state.lock().unwrap().queries,
         vec![(height(24), 1.into()), (height(39), 2.into())]
     );
+    fixture.finish();
+}
+
+#[test]
+fn acknowledgement_checks_are_bounded_per_snapshot_and_errors_are_retried() {
+    let fixture = Fixture::new();
+    let events: Vec<_> = (1..=65)
+        .map(|n| {
+            operation(n, 8, true, Duration::ZERO)
+                .batch
+                .remove(0)
+                .event_with_height
+        })
+        .collect();
+    let check = || fixture.path.packet_checks(events.iter(), Some(height(100)));
+    let first = check().unwrap();
+    assert_eq!(first.acknowledgements.unwrap().len(), 65);
+    {
+        let mut state = fixture.state.lock().unwrap();
+        assert_eq!(state.channel_queries, 1);
+        assert_eq!(
+            state.ack_queries.iter().map(Vec::len).collect_vec(),
+            vec![50, 15]
+        );
+        state.fail_acks = true;
+    }
+    assert!(matches!(check(), Err(err) if err.is_retryable_preparation()));
+    fixture.state.lock().unwrap().fail_acks = false;
+    assert_eq!(check().unwrap().acknowledgements.unwrap().len(), 65);
+    assert_eq!(fixture.state.lock().unwrap().ack_queries.len(), 5);
     fixture.finish();
 }
