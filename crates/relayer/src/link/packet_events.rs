@@ -33,6 +33,41 @@ where
         ) -> Result<Vec<IbcEventWithHeight>, Error>
         + 'a,
 {
+    query_packet_events_at_source_heights(
+        sequences,
+        query_height,
+        src_chain,
+        path,
+        chunk_size,
+        query_fn,
+    )
+    .map(move |events| {
+        events
+            .into_iter()
+            .map(|ev| ev.with_height(query_height.get()))
+            .collect()
+    })
+}
+
+/// Keep the original event heights when a relay path tracks its proof snapshot separately.
+pub(super) fn query_packet_events_at_source_heights<'a, ChainA, QueryFn>(
+    sequences: &'a [Sequence],
+    query_height: Qualified<Height>,
+    src_chain: &'a ChainA,
+    path: &'a PathIdentifiers,
+    chunk_size: usize,
+    query_fn: QueryFn,
+) -> impl Iterator<Item = Vec<IbcEventWithHeight>> + 'a
+where
+    ChainA: ChainHandle,
+    QueryFn: Fn(
+            &ChainA,
+            &PathIdentifiers,
+            &[Sequence],
+            Qualified<Height>,
+        ) -> Result<Vec<IbcEventWithHeight>, Error>
+        + 'a,
+{
     let events_total = sequences.len();
     let mut events_left = events_total;
 
@@ -55,17 +90,6 @@ where
                         chunk.iter().copied().collated().format(", "),
                     );
                 }
-
-
-                // Because we use the first event height to do the client update,
-                // if the heights of the events differ, we get proof verification failures.
-                // Therefore we overwrite the events height with the query height,
-                // ie. the height of the first event.
-                let events = events
-                    .into_iter()
-                    .map(|ev| ev.with_height(query_height.get()))
-                    .collect();
-
                 Some(events)
             }
             Err(e) => {

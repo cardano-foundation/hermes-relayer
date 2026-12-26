@@ -115,7 +115,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         let Some(minimum) = operations
             .iter()
             .filter(|operation| eligible(operation))
-            .filter_map(required_query_height)
+            .flat_map(|op| op.batch.iter().map(|msg| msg.event_with_height.height))
             .min()
         else {
             return;
@@ -142,6 +142,33 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             // existing frozen/expired-client and update checks.
             return;
         };
+        // A later send in the same scan must not force earlier unordered
+        // packets to wait for another client update. Keep the original proof
+        // snapshot on both halves until we have verified replacement leaves.
+        if self.unordered_channel() {
+            if let Some(header) = retained.iter().max() {
+                let mut split = VecDeque::new();
+                for mut op in operations.drain(..) {
+                    if op.batch.len() > 1 && eligible(&op) && !op.conn_delay_needed() {
+                        let (covered, newer): (Vec<_>, Vec<_>) = std::mem::take(&mut op.batch)
+                            .into_iter()
+                            .partition(|msg| msg.event_with_height.height < *header);
+                        if !covered.is_empty() && !newer.is_empty() {
+                            let mut ready = op.clone();
+                            ready.batch = covered;
+                            split.push_back(ready);
+                            op.batch = newer;
+                        } else {
+                            op.batch = if newer.is_empty() { covered } else { newer };
+                        }
+                    }
+                    if !op.batch.is_empty() {
+                        split.push_back(op);
+                    }
+                }
+                *operations = split;
+            }
+        }
         let mut candidates: Vec<_> = retained.into_iter().map(|height| (height, true)).collect();
         candidates.extend(
             client
