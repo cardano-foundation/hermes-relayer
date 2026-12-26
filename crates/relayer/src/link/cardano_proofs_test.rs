@@ -908,7 +908,7 @@ fn acknowledgement_checks_are_bounded_per_snapshot_and_errors_are_retried() {
         );
         state.fail_acks = true;
     }
-    assert!(check().is_err());
+    assert!(matches!(check(), Err(err) if err.is_retryable_preparation()));
     fixture.state.lock().unwrap().fail_acks = false;
     assert_eq!(check().unwrap().acknowledgements.unwrap().len(), 65);
     assert_eq!(fixture.state.lock().unwrap().ack_queries.len(), 5);

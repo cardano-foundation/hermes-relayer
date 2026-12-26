@@ -1276,7 +1276,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 channel_id: self.dst_channel_id().clone(),
                 packet_commitment_sequences: sequences,
             })
-            .map_err(LinkError::relayer)
+            .map_err(|e| LinkError::query(self.dst_chain().id(), e))
     }
 
     /// Checks if a packet commitment has been cleared on source.
@@ -1293,7 +1293,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 },
                 IncludeProof::No,
             )
-            .map_err(LinkError::relayer)?;
+            .map_err(|e| LinkError::query(self.src_chain().id(), e))?;
 
         Ok(bytes.is_empty())
     }
@@ -1318,7 +1318,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 channel_id: self.dst_channel_id().clone(),
                 packet_ack_sequences: sequences,
             })
-            .map_err(LinkError::relayer)
+            .map_err(|e| LinkError::query(self.dst_chain().id(), e))
     }
 
     fn write_ack_event_handled(
