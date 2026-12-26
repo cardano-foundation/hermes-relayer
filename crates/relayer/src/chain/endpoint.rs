@@ -173,6 +173,16 @@ pub trait ChainEndpoint: Sized {
         Ok(None)
     }
 
+    /// A serialized packet writer may release its queue after inclusion while
+    /// waiting for final confirmation. The caller still waits for the full commit.
+    fn submit_packet_commit(
+        &mut self,
+        messages: TrackedMsgs,
+        reply: crate::chain::handle::ReplyTo<Vec<IbcEventWithHeight>>,
+    ) {
+        let _ = reply.send(self.send_messages_and_wait_commit(messages));
+    }
+
     /// Sends one or more transactions with `msgs` to chain and
     /// synchronously wait for it to be committed.
     fn send_messages_and_wait_commit(
