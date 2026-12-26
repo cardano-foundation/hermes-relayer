@@ -120,6 +120,8 @@ pub struct OperationalData {
     pub tracking_id: TrackingId,
     /// Stores `Some(ConnectionDelay)` if the delay is non-zero and `None` otherwise
     connection_delay: Option<ConnectionDelay>,
+    /// Allow at most one extra proof selection pass for a competing update.
+    pub(super) deferred_for_update: bool,
 }
 
 impl OperationalData {
@@ -141,6 +143,7 @@ impl OperationalData {
             target,
             connection_delay,
             tracking_id,
+            deferred_for_update: false,
         }
     }
 

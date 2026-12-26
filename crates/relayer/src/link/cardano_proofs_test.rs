@@ -1082,6 +1082,39 @@ fn discovery_stays_active_through_queue_handoff_and_retries() {
 }
 
 #[test]
+fn a_hint_waiting_for_a_future_header_does_not_block_an_available_receive() {
+    let fixture = Fixture::new();
+    let mut updater = fixture.path.new_worker_path().unwrap();
+    let hint = operation(2, 40, false, Duration::ZERO)
+        .batch
+        .remove(0)
+        .event_with_height;
+    let worker = thread::spawn(move || updater.prepare_receive_root(hint));
+    let client = fixture.path.restore_dst_client();
+    let start = std::time::Instant::now();
+    while !client.in_flight_update_heights().contains(&height(41)) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(10));
+    }
+    let pending = fixture.path.execute_schedule_for_target_chain(
+        std::iter::once(operation(1, 20, false, Duration::ZERO)),
+        OperationalDataTarget::Destination,
+    );
+    // Release the hint only after checking what could be delivered at tip 40.
+    let (updates, packets) = {
+        let mut state = fixture.state.lock().unwrap();
+        state.source_height = 41;
+        (state.updates.clone(), state.packets.len())
+    };
+    worker.join().unwrap().unwrap();
+    assert!(pending.map_err(|(_, e)| e).unwrap().is_empty());
+    assert_eq!(updates, vec![height(40)]);
+    assert_eq!(packets, 1);
+    drop(client);
+    fixture.finish();
+}
+
+#[test]
 fn a_newer_pending_update_defers_only_the_uncovered_packets() {
     let fixture = Fixture::new();
     let (started_tx, started_rx) = crossbeam_channel::bounded(1);
@@ -1100,6 +1133,23 @@ fn a_newer_pending_update_defers_only_the_uncovered_packets() {
     assert!(!fixture
         .path
         .newer_update_pending(&operation(3, 38, false, Duration::ZERO)));
+    // If neither replacement proof is available, give the original batch
+    // one more pass, even if the higher update is still stalled.
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.missing.extend([(34, 1), (39, 1)]);
+    }
+    let deferred = fixture
+        .path
+        .execute_schedule_for_target_chain(
+            std::iter::once(stale.clone()),
+            OperationalDataTarget::Destination,
+        )
+        .map_err(|(_, e)| e)
+        .unwrap();
+    assert_eq!(deferred.len(), 1);
+    assert!(!fixture.path.newer_update_pending(&deferred[0]));
+    fixture.state.lock().unwrap().missing.clear();
     let mut ready = VecDeque::from([stale, older]);
     fixture.path.reuse_cardano_proof_heights(&mut ready);
     assert_eq!(ready[0].proofs_height, height(4));

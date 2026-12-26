@@ -2304,6 +2304,8 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         }
         while let Some(od) = ready.pop_front() {
             if self.newer_update_pending(&od) {
+                let mut od = od;
+                od.deferred_for_update = true;
                 debug!(height = %od.proofs_height, "deferring packet batch for a newer pending client update");
                 unprocessed.push_back(od);
                 continue;

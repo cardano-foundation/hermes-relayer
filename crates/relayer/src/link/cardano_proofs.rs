@@ -334,15 +334,27 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     /// fetching proofs. Let the next pass rebuild against that root. A lock
     /// only signals work in progress and cannot authorize packet submission.
     pub(super) fn newer_update_pending(&self, operation: &OperationalData) -> bool {
-        if !self.unordered_channel() || !eligible(operation) || operation.conn_delay_needed() {
+        if operation.deferred_for_update
+            || !self.unordered_channel()
+            || !eligible(operation)
+            || operation.conn_delay_needed()
+        {
             return false;
         }
         let client = self.restore_dst_client();
         let target = operation.proofs_height.increment();
-        client
+        // A hint can hold a lock for tip + 1 while the source is halted.
+        // Only an available header can justify another proof selection pass.
+        let Some(next) = client
             .in_flight_update_heights()
             .into_iter()
-            .any(|h| h.revision_number() == target.revision_number() && h > target)
+            .filter(|h| h.revision_number() == target.revision_number() && *h > target)
+            .min()
+        else {
+            return false;
+        };
+        self.src_latest_height()
+            .is_ok_and(|tip| tip.revision_number() == target.revision_number() && next <= tip)
             && client
                 .retained_proof_heights(target, target)
                 .is_ok_and(|v| v.is_empty())
@@ -491,6 +503,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     group.proofs_height == operation.proofs_height
                         && successful_acknowledgements(group)
                 }) {
+                    group.deferred_for_update |= operation.deferred_for_update;
                     group.batch.extend(operation.batch);
                     continue;
                 }
