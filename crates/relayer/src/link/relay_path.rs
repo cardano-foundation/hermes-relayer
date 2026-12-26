@@ -60,7 +60,7 @@ use crate::link::error::{self, LinkError};
 use crate::link::operational_data::{
     OperationalData, OperationalDataTarget, TrackedEvents, TransitMessage,
 };
-use crate::link::packet_events::query_packet_events_with;
+use crate::link::packet_events::query_packet_events_at_source_heights;
 use crate::link::packet_events::query_send_packet_events;
 use crate::link::packet_events::query_write_ack_events;
 use crate::link::pending::PendingTxs;
@@ -820,7 +820,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         let input = events.events();
         let src_height = match input.first() {
             None => return Ok((None, None)),
-            Some(ev) => ev.height,
+            Some(ev) => events.query_height.unwrap_or(ev.height),
         };
 
         let dst_latest_info = self
@@ -905,7 +905,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                         self.build_recv_or_timeout_from_send_packet_event(
                             event,
                             &dst_latest_info,
-                            event_with_height.height,
+                            events.query_height.unwrap_or(event_with_height.height),
                         )?
                     }
                 }
@@ -924,7 +924,10 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                         (None, None)
                     } else {
                         (
-                            self.build_ack_from_recv_event(event, event_with_height.height)?,
+                            self.build_ack_from_recv_event(
+                                event,
+                                events.query_height.unwrap_or(event_with_height.height),
+                            )?,
                             None,
                         )
                     }
@@ -1538,6 +1541,12 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         }
     }
 
+    fn preserve_packet_origin(&self) -> bool {
+        self.unordered_channel()
+            && matches!(self.src_chain().config(), Ok(ChainConfig::CosmosSdk(_)))
+            && matches!(self.dst_chain().config(), Ok(ChainConfig::Cardano(_)))
+    }
+
     /// Schedules the relaying of [`MsgRecvPacket`] and [`MsgTimeout`] messages.
     ///
     /// The optional [`Height`] parameter allows specify a height on the source
@@ -1622,7 +1631,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
 
         // Chunk-up the list of sequence nrs. into smaller parts,
         // and schedule operational data incrementally across each chunk.
-        for events_chunk in query_packet_events_with(
+        for events_chunk in query_packet_events_at_source_heights(
             sequences,
             Qualified::SmallerEqual(query_height),
             self.src_chain(),
@@ -1637,7 +1646,12 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                 }
             });
 
-            self.events_to_operational_data(TrackedEvents::new(events_chunk, tracking_id))?;
+            self.events_to_operational_data(TrackedEvents::cleared(
+                events_chunk,
+                tracking_id,
+                query_height,
+                self.preserve_packet_origin(),
+            ))?;
         }
 
         Ok(())
@@ -1698,7 +1712,7 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         );
 
         // Incrementally process all the available sequence numbers in chunks
-        for events_chunk in query_packet_events_with(
+        for events_chunk in query_packet_events_at_source_heights(
             sequences,
             Qualified::SmallerEqual(query_height),
             self.src_chain(),
@@ -1707,7 +1721,12 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             query_write_ack_events,
         ) {
             telemetry!(self.record_cleared_acknowledgments(events_chunk.iter()));
-            self.events_to_operational_data(TrackedEvents::new(events_chunk, tracking_id))?;
+            self.events_to_operational_data(TrackedEvents::cleared(
+                events_chunk,
+                tracking_id,
+                query_height,
+                self.preserve_packet_origin(),
+            ))?;
         }
 
         Ok(())

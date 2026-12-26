@@ -194,6 +194,49 @@ fn runtime(
                         .send(result.ok_or_else(|| Error::query("missing root".into())))
                         .unwrap();
                 }
+                ChainRequest::QueryChannel { reply_to, .. } => {
+                    use ibc_relayer_types::core::ics04_channel::channel::{
+                        Counterparty, UpgradeState,
+                    };
+                    reply_to
+                        .send(Ok((
+                            ChannelEnd::new(
+                                ChannelState::Open(UpgradeState::NotUpgrading),
+                                Ordering::Unordered,
+                                Counterparty::new(
+                                    PortId::transfer(),
+                                    Some(ChannelId::new(if source { 7 } else { 0 })),
+                                ),
+                                vec![ConnectionId::new(0)],
+                                "ics20-1".parse().unwrap(),
+                                1.into(),
+                            ),
+                            None,
+                        )))
+                        .unwrap();
+                }
+                ChainRequest::BuildPacketProofs {
+                    height,
+                    sequence,
+                    reply_to,
+                    ..
+                } => {
+                    state.queries.push((height, sequence));
+                    reply_to
+                        .send(Ok(Proofs::new(
+                            CommitmentProofBytes::try_from(MerkleProof {
+                                proofs: vec![Default::default()],
+                            })
+                            .unwrap(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            height.increment(),
+                        )
+                        .unwrap()))
+                        .unwrap();
+                }
                 ChainRequest::QueryUnreceivedPackets { request, reply_to } => {
                     reply_to
                         .send(Ok(request.packet_commitment_sequences))
@@ -754,4 +797,76 @@ fn packet_commitments_include_both_timeout_height_components() {
         hex::encode(packet_commitment(&bounded)),
         "fdab2eec51c0ba0fff1d7d3d96b1974bb35d6e94090564d9a2a0eec59c83c78c"
     );
+}
+
+#[test]
+fn recovery_reuses_an_accepted_root_before_the_scan_with_fresh_proofs() {
+    for preserve in [false, true] {
+        let mut fixture = Fixture::new();
+        {
+            let mut state = fixture.state.lock().unwrap();
+            state.source_height = 2117;
+            state.retained.insert(height(1669), 95);
+        }
+        let events = (31..=40)
+            .map(|n| {
+                operation(n, 1653, false, Duration::ZERO)
+                    .batch
+                    .remove(0)
+                    .event_with_height
+            })
+            .collect();
+        let tracked = TrackedEvents::cleared(
+            events,
+            TrackingId::new_packet_clearing(),
+            height(2079),
+            preserve,
+        );
+        fixture.path.events_to_operational_data(tracked).unwrap();
+        fixture.path.execute_schedule().unwrap();
+        {
+            let state = fixture.state.lock().unwrap();
+            assert_eq!(state.updates.len(), usize::from(!preserve));
+            let proof = if preserve { 1669 } else { 2117 };
+            assert_eq!(state.packets.len(), 1);
+            assert_eq!(state.packets[0].len(), 10);
+            for (i, msg) in state.packets[0].iter().enumerate() {
+                let receive =
+                    ibc_proto::ibc::core::channel::v1::MsgRecvPacket::decode(msg.value.as_slice())
+                        .unwrap();
+                assert_eq!(receive.proof_height, Some(height(proof).into()));
+                assert_eq!(state.queries[i], (height(2079), (31 + i as u64).into()));
+                assert_eq!(
+                    state.queries[10 + i],
+                    (height(proof - 1), (31 + i as u64).into())
+                );
+            }
+        }
+        fixture.finish();
+    }
+}
+
+#[test]
+fn later_packets_do_not_block_reuse_of_a_retained_root() {
+    let fixture = Fixture::new();
+    fixture
+        .state
+        .lock()
+        .unwrap()
+        .retained
+        .insert(height(25), 95);
+    let mut op = operation(1, 10, false, Duration::ZERO);
+    op.proofs_height = height(36);
+    op.batch
+        .extend(operation(2, 28, false, Duration::ZERO).batch);
+    let mut ready = VecDeque::from([op]);
+    fixture.path.reuse_cardano_proof_heights(&mut ready);
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[0].proofs_height, height(24));
+    assert_eq!(ready[1].proofs_height, height(39));
+    assert_eq!(
+        fixture.state.lock().unwrap().queries,
+        vec![(height(24), 1.into()), (height(39), 2.into())]
+    );
+    fixture.finish();
 }

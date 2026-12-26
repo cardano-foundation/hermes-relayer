@@ -41,6 +41,7 @@ impl Display for OperationalDataTarget {
 /// tracking number to ensure better observability.
 pub struct TrackedEvents {
     events: Vec<IbcEventWithHeight>,
+    pub(super) query_height: Option<Height>,
     tracking_id: TrackingId,
 }
 
@@ -48,7 +49,26 @@ impl TrackedEvents {
     pub fn new(events: Vec<IbcEventWithHeight>, tracking_id: TrackingId) -> Self {
         Self {
             events,
+            query_height: None,
             tracking_id,
+        }
+    }
+
+    pub(super) fn cleared(
+        mut events: Vec<IbcEventWithHeight>,
+        tracking_id: TrackingId,
+        query_height: Height,
+        preserve_origin: bool,
+    ) -> Self {
+        if !preserve_origin {
+            for event in &mut events {
+                event.height = query_height;
+            }
+        }
+        Self {
+            events,
+            tracking_id,
+            query_height: Some(query_height),
         }
     }
 
@@ -148,6 +168,10 @@ impl OperationalData {
         TrackedEvents {
             events,
             tracking_id: self.tracking_id,
+            // A rebuilt destination batch still needs a single snapshot, even
+            // when its packets originated in different blocks.
+            query_height: (self.target == OperationalDataTarget::Destination)
+                .then_some(self.proofs_height),
         }
     }
 
