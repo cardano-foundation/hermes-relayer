@@ -12,6 +12,12 @@ struct Fixture {
 
 impl Fixture {
     fn load(name: &str) -> Self {
+        let registered = name == "receive";
+        let name = if name == "first-mint" {
+            "receive"
+        } else {
+            name
+        };
         let data: JsonValue = serde_json::from_str(if name == "consolidate" {
             include_str!("fixtures/packet-consolidation-signing.json")
         } else {
@@ -127,7 +133,7 @@ impl Fixture {
         let mut transaction: pallas_primitives::conway::Tx =
             minicbor::decode(&hex::decode(row["cbor"].as_str().unwrap()).unwrap()).unwrap();
         transaction.transaction_witness_set.vkeywitness = None;
-        Self {
+        let mut fixture = Self {
             policy: TransactionSigningPolicy::from_json(&data["manifest"].to_string(), 0, limits)
                 .unwrap(),
             bytes: minicbor::to_vec(transaction).unwrap(),
@@ -152,7 +158,60 @@ impl Fixture {
                     BTreeMap::new()
                 },
             },
+        };
+        if registered {
+            fixture.use_registered_voucher();
         }
+        fixture
+    }
+
+    // The original captured receive created metadata. Derive a policy-only
+    // fixture for a registered asset by removing the registry spend and mint.
+    fn use_registered_voucher(&mut self) {
+        use pallas_primitives::conway::{RedeemerTag, Redeemers};
+        let mut tx = self.transaction();
+        let body = &mut tx.transaction_body;
+        let mut inputs = body.inputs.clone().to_vec();
+        let shard = inputs.remove(0);
+        let resolved = self
+            .resolved
+            .regular
+            .remove(&TransactionOutRef {
+                transaction_id: shard.transaction_id.as_ref().try_into().unwrap(),
+                output_index: shard.index,
+            })
+            .unwrap();
+        assert_eq!(resolved.address, self.policy.trace_registry_address);
+        body.inputs = inputs.into();
+        body.outputs.remove(3); // reference NFT
+        body.outputs.remove(2); // registry
+        let mut mint = body.mint.take().unwrap().to_vec();
+        let (_, names) = mint
+            .iter_mut()
+            .find(|(policy, _)| policy.as_ref() == self.policy.voucher_policy)
+            .unwrap();
+        let mut names_vec = names.clone().to_vec();
+        names_vec.retain(|(name, _)| !name.starts_with(&CIP67_REFERENCE_NFT_LABEL));
+        *names = names_vec.try_into().unwrap();
+        body.mint = Some(mint.try_into().unwrap());
+        let mut redeemers: Vec<_> = tx
+            .transaction_witness_set
+            .redeemer
+            .as_ref()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        redeemers.retain(|(key, _)| key.tag != RedeemerTag::Spend || key.index != 0);
+        for (key, _) in &mut redeemers {
+            if key.tag == RedeemerTag::Spend {
+                key.index -= 1;
+            }
+        }
+        tx.transaction_witness_set.redeemer = Some(Redeemers::from(
+            pallas_codec::utils::NonEmptyKeyValuePairs::try_from(redeemers).unwrap(),
+        ));
+        self.bytes = minicbor::to_vec(tx).unwrap();
     }
 
     fn validate(&self, bytes: &[u8]) -> Result<(), Error> {
@@ -164,6 +223,16 @@ impl Fixture {
     fn transaction(&self) -> pallas_primitives::conway::Tx {
         minicbor::decode(&self.bytes).unwrap()
     }
+}
+
+#[test]
+fn captured_first_mint_cannot_charge_hermes_for_metadata() {
+    let fixture = Fixture::load("first-mint");
+    let error = fixture.validate(&fixture.bytes).unwrap_err().to_string();
+    assert!(
+        error.contains("cannot mint voucher reference NFTs"),
+        "{error}"
+    );
 }
 
 #[test]
