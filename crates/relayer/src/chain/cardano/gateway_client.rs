@@ -3028,6 +3028,9 @@ fn packet_transaction_description(
         "/ibc.cardano.v1.InitializePacketLanes" if operation == "MsgRecvPacket" => {
             Ok("InitializePacketLanes".into())
         }
+        "/ibc.cardano.v1.CompactPacketBalances" if operation == "MsgRecvPacket" => {
+            Ok("CompactPacketBalances".into())
+        }
         "/ibc.cardano.v1.ConsolidatePacketLiquidity" => Ok("ConsolidatePacketLiquidity".into()),
         _ => Err(Error::Transaction(format!(
             "Unsupported {operation} transaction profile {profile}"
@@ -3037,6 +3040,18 @@ fn packet_transaction_description(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compaction_can_only_precede_a_receive() {
+        let profile = "/ibc.cardano.v1.CompactPacketBalances";
+        assert_eq!(
+            super::packet_transaction_description(profile, "MsgRecvPacket", 20).unwrap(),
+            "CompactPacketBalances"
+        );
+        for operation in ["MsgAcknowledgement", "MsgTimeout", "MsgTimeoutOnClose"] {
+            assert!(super::packet_transaction_description(profile, operation, 20).is_err());
+        }
+    }
+
     #[test]
     fn acknowledgement_noop_requires_an_explicit_result_and_no_transaction() {
         use super::super::generated::ibc::core::channel::v1::{
@@ -3501,7 +3516,7 @@ mod tests {
     fn gateway_packet_batch_rejects_invalid_transaction_encoding() {
         use super::super::generated::ibc::cardano::v1::BuildPacketBatchResponse;
 
-        for stage in ["initialize", "send"] {
+        for stage in ["initialize", "send", "compact"] {
             for value in [vec![0xff], vec![], b"abc".to_vec(), b"84xz".to_vec()] {
                 let batch = BuildPacketBatchResponse {
                     stage: stage.to_string(),

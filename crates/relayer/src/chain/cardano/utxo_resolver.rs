@@ -220,6 +220,8 @@ pub(crate) fn transaction_consumes_output_from(
 pub struct ResolvedTransactionInputs {
     pub regular: BTreeMap<TransactionOutRef, ResolvedInput>,
     pub collateral: BTreeMap<TransactionOutRef, ResolvedInput>,
+    pub references: BTreeMap<TransactionOutRef, ResolvedInput>,
+    pub compaction_clock: Option<super::transaction_evaluator::CompactionClock>,
 }
 
 impl ResolvedTransactionInputs {
@@ -394,7 +396,39 @@ impl KupoInputResolver {
         Ok(ResolvedTransactionInputs {
             regular,
             collateral,
+            ..Default::default()
         })
+    }
+
+    /// Only funded compaction needs independent evidence of the request
+    /// and sequencer. Neither may be spent by the maintenance transaction.
+    pub(super) async fn compaction_references(
+        &self,
+        bytes: &[u8],
+    ) -> Result<BTreeMap<TransactionOutRef, ResolvedInput>, Error> {
+        let tx = decode_transaction(bytes, "compaction references")?;
+        let refs = tx
+            .transaction_body
+            .reference_inputs
+            .as_ref()
+            .filter(|refs| refs.len() == 3)
+            .ok_or_else(|| {
+                Error::Signer("expected guard, sequencer and funded intent references".into())
+            })?;
+        let mut resolved = BTreeMap::new();
+        for input in refs.iter() {
+            let key = TransactionOutRef::from_transaction_input(input);
+            self.resolve_transaction_outputs(
+                key.transaction_id,
+                &BTreeSet::from([key.output_index]),
+                &mut resolved,
+            )
+            .await?;
+        }
+        if resolved.len() != 3 {
+            return Err(Error::Signer("unresolved compaction reference".into()));
+        }
+        Ok(resolved)
     }
 
     async fn resolve_inline_datum(&self, hash: &str) -> Result<Vec<u8>, Error> {

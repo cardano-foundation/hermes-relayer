@@ -91,6 +91,9 @@ pub struct OperationalData {
     pub proofs_height: Height,
     /// The batch of messages associated with this piece of operational data.
     pub batch: Vec<TransitMessage>,
+    // Independent of the connection delay. The normal receipt and timeout
+    // refresh still visits deferred receives.
+    pub(super) receive_retry: Option<(Instant, crate::error::CardanoReceiveBarrier)>,
     /// Represents the target of the packet messages, either the source or the destination
     /// chain.
     pub target: OperationalDataTarget,
@@ -117,6 +120,7 @@ impl OperationalData {
         OperationalData {
             proofs_height,
             batch: vec![],
+            receive_retry: None,
             target,
             connection_delay,
             tracking_id,

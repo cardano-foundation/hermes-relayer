@@ -336,6 +336,19 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
     }
 }
 
+// Acknowledgements clear outstanding sends. Both lanes must have none
+// before compaction. Only reorder ready work on an unordered Cardano path.
+pub(super) fn prioritize_settlements(ready: &mut VecDeque<OperationalData>) {
+    ready.make_contiguous().sort_by_key(|op| {
+        !op.batch.iter().all(|msg| {
+            matches!(
+                msg.event_with_height.event,
+                IbcEvent::WriteAcknowledgement(_)
+            )
+        })
+    });
+}
+
 pub(super) fn eligible(operation: &OperationalData) -> bool {
     operation.target == OperationalDataTarget::Destination
         && !operation.batch.is_empty()

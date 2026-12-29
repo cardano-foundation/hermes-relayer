@@ -86,6 +86,7 @@ struct State {
     queries: Vec<(Height, Sequence)>,
     updates: Vec<Height>,
     packets: Vec<Vec<Any>>,
+    blocked: Option<(u64, crate::error::CardanoReceiveBarrier)>,
     remaining: Option<Duration>,
     delay_queries: Vec<Height>,
     pause_header: Option<(
@@ -107,6 +108,7 @@ impl Default for State {
             queries: vec![],
             updates: vec![],
             packets: vec![],
+            blocked: None,
             remaining: Some(Duration::from_secs(9)),
             delay_queries: vec![],
             pause_header: None,
@@ -302,8 +304,34 @@ fn runtime(
                     tracked_msgs,
                     reply_to,
                 } => {
+                    let blocked = state.blocked.filter(|&(sequence, _)| {
+                        tracked_msgs.msgs.iter().any(|msg| {
+                            msg.type_url.ends_with("MsgRecvPacket")
+                                && ibc_proto::ibc::core::channel::v1::MsgRecvPacket::decode(
+                                    msg.value.as_slice(),
+                                )
+                                .ok()
+                                .and_then(|msg| msg.packet)
+                                .is_some_and(|p| p.sequence == sequence)
+                        })
+                    });
                     state.packets.push(tracked_msgs.msgs);
-                    reply_to.send(Ok(vec![])).unwrap();
+                    reply_to
+                        .send(match blocked {
+                            Some((sequence, reason)) => Err(Error::cardano_receive_deferred(
+                                reason,
+                                sequence,
+                                vec![tendermint_rpc::endpoint::broadcast::tx_sync::Response {
+                                    codespace: String::new(),
+                                    code: tendermint::abci::Code::Ok,
+                                    data: Default::default(),
+                                    log: String::new(),
+                                    hash: tendermint::Hash::Sha256([19; 32]),
+                                }],
+                            )),
+                            None => Ok(vec![]),
+                        })
+                        .unwrap();
                 }
                 ChainRequest::QueryPacketDelay { request, reply_to } => {
                     assert!(!source, "only query the Cardano ledger");
@@ -461,6 +489,78 @@ fn mixed_receives_and_acks_at_different_event_heights_share_one_update() {
         assert!(state.queries.iter().all(|(h, _)| *h == height(39)));
     }
     fixture.finish();
+}
+
+#[test]
+fn full_lane_keeps_only_the_unsigned_receive_and_drains_acks_before_the_suffix() {
+    check_deferred_receive(crate::error::CardanoReceiveBarrier::LaneFull, 2, 1);
+}
+
+#[test]
+fn unregistered_voucher_retries_without_delaying_the_following_receives() {
+    check_deferred_receive(
+        crate::error::CardanoReceiveBarrier::VoucherUnregistered,
+        1,
+        2,
+    );
+}
+
+fn check_deferred_receive(
+    reason: crate::error::CardanoReceiveBarrier,
+    receives: usize,
+    ack: usize,
+) {
+    let mut f = Fixture::new();
+    f.path.confirm_txes = true;
+    f.state.lock().unwrap().blocked = Some((20, reason));
+    let mut batch = operation(19, 8, false, Duration::ZERO);
+    for sequence in [20, 21, 36] {
+        batch
+            .batch
+            .extend(operation(sequence, 8, false, Duration::ZERO).batch);
+    }
+    f.path.dst_operational_data.push_back(batch);
+    f.path
+        .dst_operational_data
+        .push_back(operation(10, 8, true, Duration::ZERO));
+    f.path.execute_schedule().unwrap();
+    let prefix = f.path.pending_txs_dst.pending_queue.pop_front().unwrap();
+    assert_eq!(prefix.tx_hashes.0, vec![tendermint::Hash::Sha256([19; 32])]);
+    assert_eq!(prefix.original_od.batch.len(), 1);
+    assert!(
+        matches!(&prefix.original_od.batch[0].event_with_height.event, IbcEvent::SendPacket(event) if event.packet.sequence==19.into())
+    );
+    let mut queued = f.path.dst_operational_data.clone_vec();
+    assert_eq!(queued.len(), 1);
+    let item = queued.front_mut().unwrap();
+    assert_eq!(item.batch.len(), 1);
+    assert!(
+        matches!(&item.batch[0].event_with_height.event, IbcEvent::SendPacket(event) if event.packet.sequence==20.into())
+    );
+    f.path.execute_schedule().unwrap();
+    {
+        let mut s = f.state.lock().unwrap();
+        assert_eq!(s.packets.len(), 3);
+        assert!(s.packets[ack][0].type_url.ends_with("MsgAcknowledgement"));
+        let sequences = s.packets[receives]
+            .iter()
+            .map(|msg| {
+                ibc_proto::ibc::core::channel::v1::MsgRecvPacket::decode(msg.value.as_slice())
+                    .unwrap()
+                    .packet
+                    .unwrap()
+                    .sequence
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sequences, vec![21, 36]);
+        s.blocked = None;
+    }
+    item.receive_retry = Some((Instant::now(), reason));
+    f.path.dst_operational_data.replace(queued);
+    f.path.execute_schedule().unwrap();
+    assert!(f.path.dst_operational_data.is_empty());
+    assert_eq!(f.state.lock().unwrap().packets.len(), 4);
+    f.finish();
 }
 
 #[test]

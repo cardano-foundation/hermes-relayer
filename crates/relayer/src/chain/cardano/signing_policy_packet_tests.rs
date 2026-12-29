@@ -12,12 +12,29 @@ struct Fixture {
 
 impl Fixture {
     fn load(name: &str) -> Self {
+        let registered = name == "receive";
+        let name = if name == "first-mint" {
+            "receive"
+        } else {
+            name
+        };
         let data: JsonValue = serde_json::from_str(if name == "consolidate" {
             include_str!("fixtures/packet-consolidation-signing.json")
         } else {
             include_str!("fixtures/packet-lane-signing.json")
         })
         .unwrap();
+        let mut data = data;
+        if name.starts_with("compact-") {
+            let mut compact: JsonValue =
+                serde_json::from_str(include_str!("fixtures/packet-compaction-signing.json"))
+                    .unwrap();
+            for root in ["state", "guard"] {
+                data["manifest"]["packet_state"][root] = compact["state"][root].take();
+            }
+            data["cases"] = compact["cases"].take();
+            data["signer"] = compact["signer"].take();
+        }
         let row = data["cases"]
             .as_array()
             .unwrap()
@@ -25,13 +42,18 @@ impl Fixture {
             .find(|row| row["name"] == name)
             .unwrap();
         let signer = data["signer"].as_str().unwrap().to_string();
-        let intent = if name == "consolidate" {
+        let intent = if name == "consolidate" || name == "compact-receive" {
+            let timeout_timestamp = if name == "compact-receive" {
+                1_800_001_000_000_000_000
+            } else {
+                1_800_000_000_000_000_000
+            };
             let message = MsgRecvPacket {
                 packet: Some(super::super::generated::ibc::core::channel::v1::Packet {
-                    sequence: 1, source_port: "transfer".into(), source_channel: "channel-7".into(),
+                    sequence: if name=="compact-receive"{2}else{1}, source_port: "transfer".into(), source_channel: "channel-7".into(),
                     destination_port: "transfer".into(), destination_channel: "channel-0".into(),
                     data: serde_json::to_vec(&serde_json::json!({"denom": "transfer/channel-7/6c6f76656c616365", "amount": "12000000", "sender": "cosmos1sender", "receiver": signer, "memo": ""})).unwrap(),
-                    timeout_height: None, timeout_timestamp: 1800000000000000000,
+                    timeout_height: None, timeout_timestamp,
                 }), signer: signer.clone(), ..Default::default()
             };
             let original = SigningIntent::ibc(
@@ -41,8 +63,12 @@ impl Fixture {
                 0,
             )
             .unwrap();
-            SigningIntent::packet_consolidation(&original).unwrap()
-        } else if name == "send" {
+            if name == "compact-receive" {
+                original.compaction().unwrap()
+            } else {
+                SigningIntent::packet_consolidation(&original).unwrap()
+            }
+        } else if name == "send" || name == "compact-send" {
             SigningIntent::funded_batch(
                 "transfer",
                 "channel-0",
@@ -63,6 +89,11 @@ impl Fixture {
             } else {
                 intent
             }
+        };
+        let intent = if name == "compact-send" {
+            intent.compaction().unwrap()
+        } else {
+            intent
         };
         let resolve = |kind: &str| {
             row[kind]
@@ -107,7 +138,7 @@ impl Fixture {
         let mut transaction: pallas_primitives::conway::Tx =
             minicbor::decode(&hex::decode(row["cbor"].as_str().unwrap()).unwrap()).unwrap();
         transaction.transaction_witness_set.vkeywitness = None;
-        Self {
+        let mut fixture = Self {
             policy: TransactionSigningPolicy::from_json(&data["manifest"].to_string(), 0, limits)
                 .unwrap(),
             bytes: minicbor::to_vec(transaction).unwrap(),
@@ -116,8 +147,76 @@ impl Fixture {
             resolved: ResolvedTransactionInputs {
                 regular: resolve("regular"),
                 collateral: resolve("collateral"),
+                // The emulator starts at Unix second 1_800_000_000 with one-second slots.
+                compaction_clock: name.starts_with("compact-").then(|| {
+                    super::super::transaction_evaluator::CompactionClock {
+                        system_start_ns: 1_800_000_000_000_000_000,
+                        eras: vec![serde_json::json!({
+                            "start": {"slot": 0, "time": {"seconds": 0}},
+                            "parameters": {"slotLength": {"milliseconds": 1000}}
+                        })],
+                    }
+                }),
+                references: if name == "compact-send" {
+                    resolve("references")
+                } else {
+                    BTreeMap::new()
+                },
             },
+        };
+        if registered {
+            fixture.use_registered_voucher();
         }
+        fixture
+    }
+
+    // The original captured receive created metadata. Derive a policy-only
+    // fixture for a registered asset by removing the registry spend and mint.
+    fn use_registered_voucher(&mut self) {
+        use pallas_primitives::conway::{RedeemerTag, Redeemers};
+        let mut tx = self.transaction();
+        let body = &mut tx.transaction_body;
+        let mut inputs = body.inputs.clone().to_vec();
+        let shard = inputs.remove(0);
+        let resolved = self
+            .resolved
+            .regular
+            .remove(&TransactionOutRef {
+                transaction_id: shard.transaction_id.as_ref().try_into().unwrap(),
+                output_index: shard.index,
+            })
+            .unwrap();
+        assert_eq!(resolved.address, self.policy.trace_registry_address);
+        body.inputs = inputs.into();
+        body.outputs.remove(3); // reference NFT
+        body.outputs.remove(2); // registry
+        let mut mint = body.mint.take().unwrap().to_vec();
+        let (_, names) = mint
+            .iter_mut()
+            .find(|(policy, _)| policy.as_ref() == self.policy.voucher_policy)
+            .unwrap();
+        let mut names_vec = names.clone().to_vec();
+        names_vec.retain(|(name, _)| !name.starts_with(&CIP67_REFERENCE_NFT_LABEL));
+        *names = names_vec.try_into().unwrap();
+        body.mint = Some(mint.try_into().unwrap());
+        let mut redeemers: Vec<_> = tx
+            .transaction_witness_set
+            .redeemer
+            .as_ref()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        redeemers.retain(|(key, _)| key.tag != RedeemerTag::Spend || key.index != 0);
+        for (key, _) in &mut redeemers {
+            if key.tag == RedeemerTag::Spend {
+                key.index -= 1;
+            }
+        }
+        tx.transaction_witness_set.redeemer = Some(Redeemers::from(
+            pallas_codec::utils::NonEmptyKeyValuePairs::try_from(redeemers).unwrap(),
+        ));
+        self.bytes = minicbor::to_vec(tx).unwrap();
     }
 
     fn validate(&self, bytes: &[u8]) -> Result<(), Error> {
@@ -129,6 +228,16 @@ impl Fixture {
     fn transaction(&self) -> pallas_primitives::conway::Tx {
         minicbor::decode(&self.bytes).unwrap()
     }
+}
+
+#[test]
+fn captured_first_mint_cannot_charge_hermes_for_metadata() {
+    let fixture = Fixture::load("first-mint");
+    let error = fixture.validate(&fixture.bytes).unwrap_err().to_string();
+    assert!(
+        error.contains("cannot mint voucher reference NFTs"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -575,4 +684,126 @@ fn escrow_exemption_requires_existing_identity_and_backed_principal() {
         0,
         "ordinary settlement cannot inflate the original principal"
     );
+}
+
+#[test]
+fn compaction_is_bound_to_the_transfer_lane_and_funded_intent() {
+    let mut recv = Fixture::load("compact-receive");
+    recv.validate(&recv.bytes).unwrap();
+    recv.intent.packet.as_mut().unwrap().sequence = 1;
+    assert!(recv.validate(&recv.bytes).is_err());
+    recv.intent.packet.as_mut().unwrap().sequence = 2;
+    recv.intent.transfer.as_mut().unwrap().action = TransferAction::Refund;
+    assert!(recv.validate(&recv.bytes).is_err());
+    let mut send = Fixture::load("compact-send");
+    send.validate(&send.bytes).unwrap();
+    let mut tx = send.transaction();
+    let mut refs = tx
+        .transaction_body
+        .reference_inputs
+        .take()
+        .unwrap()
+        .to_vec();
+    refs[0].index += 1;
+    tx.transaction_body.reference_inputs = Some(refs.try_into().unwrap());
+    assert!(send.validate(&minicbor::to_vec(tx).unwrap()).is_err());
+    let saved = send.intent.funded_intent;
+    send.intent.funded_intent = Some([5; 32]);
+    assert!(send.validate(&send.bytes).is_err());
+    send.intent.funded_intent = saved;
+    send.resolved
+        .references
+        .retain(|id, _| Some(id.transaction_id) != saved);
+    assert!(send.validate(&send.bytes).is_err());
+}
+
+#[test]
+fn compaction_requires_a_live_receive_through_the_validity_end() {
+    let mut f = Fixture::load("compact-receive");
+    let body = f.transaction().transaction_body;
+    let clock = f.resolved.compaction_clock.as_ref().unwrap();
+    let start = clock
+        .unix_ns(body.validity_interval_start.unwrap())
+        .unwrap();
+    let end = clock.unix_ns(body.ttl.unwrap()).unwrap();
+    for (timeout, accepted) in [
+        (1_800_000_000_000_000_000, false),
+        (0, false),
+        (start, false),
+        (end - 1, false),
+        (end, false),
+        (end + 1, true),
+    ] {
+        f.intent.packet.as_mut().unwrap().timeout_timestamp = timeout;
+        assert_eq!(f.validate(&f.bytes).is_ok(), accepted, "timeout {timeout}");
+    }
+    for (revision, height) in [(1, 0), (0, 1)] {
+        let packet = f.intent.packet.as_mut().unwrap();
+        packet.timeout_revision_number = revision;
+        packet.timeout_revision_height = height;
+        assert!(f.validate(&f.bytes).is_err());
+    }
+    let mut f = Fixture::load("compact-receive");
+    f.resolved.compaction_clock = None;
+    assert!(f.validate(&f.bytes).is_err());
+}
+
+#[test]
+fn compaction_requires_an_unexpired_funded_request() {
+    let mut f = Fixture::load("compact-send");
+    f.validate(&f.bytes).unwrap();
+    let hash = f.intent.funded_intent.unwrap();
+    // The fixture is valid from slot 40 until slot 100.
+    let end = 1_800_000_100_000_000_000_i64;
+    let limit = 1_800_086_440_000_000_000_i64;
+    for (timeout, accepted) in [
+        (-1, false),
+        (1, false),
+        (end - 1, false),
+        (end, false),
+        (end + 1, true),
+        (limit, true),
+        (limit + 1, false),
+    ] {
+        let (_, request) = f
+            .resolved
+            .references
+            .iter_mut()
+            .find(|(r, _)| r.transaction_id == hash)
+            .unwrap();
+        let mut data: PlutusData =
+            minicbor::decode(request.inline_datum.as_deref().unwrap()).unwrap();
+        let PlutusData::Constr(fields) = &mut data else {
+            panic!("expected funded request")
+        };
+        fields.fields[4] = PlutusData::BigInt(BigInt::Int(timeout.into()));
+        request.inline_datum = Some(minicbor::to_vec(data).unwrap());
+        assert_eq!(f.validate(&f.bytes).is_ok(), accepted, "timeout {timeout}");
+    }
+    let mut f = Fixture::load("compact-send");
+    f.resolved.compaction_clock = None;
+    assert!(f.validate(&f.bytes).is_err());
+}
+
+#[test]
+fn compaction_refuses_minting_different_payouts_or_pending_obligations() {
+    let mut f = Fixture::load("compact-receive");
+    let mut tx = f.transaction();
+    tx.transaction_body.mint = Fixture::load("send").transaction().transaction_body.mint;
+    assert!(f.validate(&minicbor::to_vec(tx).unwrap()).is_err());
+    let mut tx = f.transaction();
+    tx.transaction_body.outputs.swap_remove(0);
+    assert!(f.validate(&minicbor::to_vec(tx).unwrap()).is_err());
+    let guard = f
+        .resolved
+        .regular
+        .values_mut()
+        .find(|input| !input.assets.is_empty())
+        .unwrap();
+    let mut data: PlutusData = minicbor::decode(guard.inline_datum.as_deref().unwrap()).unwrap();
+    if let PlutusData::Constr(fields) = &mut data {
+        fields.fields[6] = fields.fields[11].clone();
+    }
+    guard.inline_datum = Some(minicbor::to_vec(data).unwrap());
+    assert!(f.validate(&f.bytes).is_err());
 }

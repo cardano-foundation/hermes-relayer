@@ -62,6 +62,12 @@ mod namada_disabled {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardanoReceiveBarrier {
+    LaneFull,
+    VoucherUnregistered,
+}
+
 define_error! {
     Error {
         Io
@@ -93,6 +99,14 @@ define_error! {
                 tx: abci::response::DeliverTx,
             }
             |e| { format!("DeliverTx Commit returns error: {0}. RawResult: {1:?}", e.detail, e.tx) },
+
+        CardanoReceiveDeferred
+            {
+                reason: CardanoReceiveBarrier,
+                sequence: u64,
+                submitted: Vec<TxSyncResponse>,
+            }
+            |e| { format_args!("Cardano packet {} deferred: {:?}", e.sequence, e.reason) },
 
         SendTx
             {

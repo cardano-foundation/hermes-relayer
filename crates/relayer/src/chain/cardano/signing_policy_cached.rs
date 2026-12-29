@@ -626,6 +626,7 @@ mod tests {
             let resolved = ResolvedTransactionInputs {
                 regular: resolve("regular"),
                 collateral: resolve("collateral"),
+                ..Default::default()
             };
             policy
                 .validate(

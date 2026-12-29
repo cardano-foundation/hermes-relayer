@@ -3,6 +3,8 @@
 //! restrict which wallet funds, script inputs, policies and payouts may be used.
 use super::*;
 use pallas_primitives::babbage::PseudoDatumOption;
+#[path = "packet_compaction.rs"]
+mod compaction;
 
 #[derive(Clone, Debug)]
 pub(super) struct PacketRoots {
@@ -121,6 +123,7 @@ impl PacketRoots {
 
 pub(super) fn is_lane_operation(intent: &SigningIntent) -> bool {
     intent.operation == "PacketBatch"
+        || intent.is_compaction()
         || intent.operation == "PacketAcknowledgementBatch"
         || intent.operation == "InitializePacketLanes"
         || intent.operation == "/ibc.applications.transfer.v1.MsgTransfer"
@@ -308,6 +311,11 @@ impl TransactionSigningPolicy {
             return self.validate_funded_intent(body, signer, intent, resolved, reject);
         }
         let redeemers = redeemers.ok_or_else(|| reject("missing packet redeemers".into()))?;
+        if intent.is_compaction() {
+            return self
+                .validate_compaction(body, redeemers, signer, intent, resolved)
+                .map_err(reject);
+        }
         for (reference, input) in &resolved.regular {
             if input.address == signer {
                 continue;
@@ -344,7 +352,7 @@ impl TransactionSigningPolicy {
                 }) {
                     return Err(reject("unauthenticated liquidity input".into()));
                 }
-            } else if input.address != self.trace_registry_address {
+            } else {
                 return Err(reject(
                     "unrelated script or third-party wallet input".into(),
                 ));
@@ -491,7 +499,6 @@ impl TransactionSigningPolicy {
                 } else {
                     policy.as_ref() == self.packet_lanes.batch_policy
                         || policy.as_ref() == self.voucher_policy
-                        || policy.as_ref() == self.trace_registry_policy
                         || operation_mint
                 };
                 if !permitted {
@@ -521,8 +528,6 @@ impl TransactionSigningPolicy {
             if value.address == self.packet_lanes.guard
                 || value.address == self.packet_lanes.batch
                 || initialization && value.address == self.packet_lanes.registry
-                || value.address == self.trace_registry_address
-                || value.address == self.voucher_metadata_address
             {
                 let escrow_principal = if value.address == self.packet_lanes.batch {
                     retained_escrow_principal(
