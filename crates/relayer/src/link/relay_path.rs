@@ -922,27 +922,9 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             active.store(true, AtomicOrdering::Release);
         }
         self.refresh_channel_route()?;
-        let mut seen = HashMap::new();
-        let mut groups = Vec::new();
         retry.extend(rx.try_iter().take(rx.len().min(32)));
-        for _ in 0..retry.len().min(32) {
-            let mut group = retry.pop_front().expect("bounded snapshot");
-            group.events.retain(|item| {
-                let key = match &item.event {
-                    IbcEvent::SendPacket(event) => (false, event.packet.sequence),
-                    IbcEvent::WriteAcknowledgement(event) => (true, event.packet.sequence),
-                    _ => return true,
-                };
-                if seen.get(&key) == Some(&item.event) {
-                    return false;
-                }
-                seen.insert(key, item.event.clone());
-                true
-            });
-            if !group.is_empty() {
-                groups.push(group);
-            }
-        }
+        let mut groups: Vec<_> = retry.drain(..retry.len().min(32)).collect();
+        deduplicate_cardano_events(&mut groups);
 
         // Each event group keeps its own Cosmos proof height. Only the initial
         // destination checks are shared. The schedule is refreshed before relay.
@@ -2906,6 +2888,45 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
             }
         }
     }
+}
+
+/// A retry may target a pruned height even though a later scan found the same
+/// packet. Keep the copy with the newest proof snapshot in its original group
+/// so unrelated packets retain their own proof heights and event order.
+fn deduplicate_cardano_events(groups: &mut Vec<TrackedEvents>) {
+    let mut best = std::collections::HashMap::new();
+    let mut keep = Vec::new();
+    for group in groups.iter() {
+        for item in group.events() {
+            let index = keep.len();
+            keep.push(true);
+            let key = match &item.event {
+                IbcEvent::SendPacket(event) => (&event.packet, None),
+                IbcEvent::WriteAcknowledgement(event) => (&event.packet, Some(&event.ack)),
+                _ => continue,
+            };
+            let height = group.query_height.unwrap_or(item.height);
+            best.entry(key)
+                .and_modify(|(previous, winner)| {
+                    if height > *previous {
+                        keep[*winner] = false;
+                        *winner = index;
+                        *previous = height;
+                    } else {
+                        keep[index] = false;
+                    }
+                })
+                .or_insert((height, index));
+        }
+    }
+
+    let mut keep = keep.into_iter();
+    groups.retain_mut(|group| {
+        group
+            .events
+            .retain(|_| keep.next().expect("one flag per event"));
+        !group.is_empty()
+    });
 }
 
 fn cap_packet_clearing_height_to_latest(clear_height: Height, latest_src_height: Height) -> Height {

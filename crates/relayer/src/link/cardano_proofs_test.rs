@@ -82,6 +82,7 @@ struct State {
     channel_queries: usize,
     fail_acks: bool,
     fail_next_packet_proof: bool,
+    pruned_through: u64,
     unavailable_proofs: bool,
     wrong_leaf: bool,
     discovery_fails: bool,
@@ -107,6 +108,7 @@ impl Default for State {
             channel_queries: 0,
             fail_acks: false,
             fail_next_packet_proof: false,
+            pruned_through: 0,
             unavailable_proofs: false,
             wrong_leaf: false,
             discovery_fails: false,
@@ -231,6 +233,12 @@ fn runtime(
                     ..
                 } => {
                     state.queries.push((height, sequence));
+                    if height.revision_height() <= state.pruned_through {
+                        reply_to
+                            .send(Err(Error::query("pruned source state".into())))
+                            .unwrap();
+                        continue;
+                    }
                     if std::mem::take(&mut state.fail_next_packet_proof) {
                         reply_to
                             .send(Err(Error::query("proof RPC unavailable".into())))
@@ -1026,6 +1034,49 @@ fn a_failed_initial_proof_is_retried_without_rediscovery() {
     );
     drop(executor);
     fixture.finish();
+}
+
+#[test]
+fn recovery_replaces_a_pruned_retry_without_changing_the_event_height() {
+    for ack in [false, true] {
+        let mut fixture = Fixture::new();
+        let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+        let mut retry = VecDeque::new();
+        fixture.state.lock().unwrap().pruned_through = 8;
+        let original = operation(1, 8, ack, Duration::ZERO).into_events();
+        fixture
+            .path
+            .events_to_operational_data(original.clone())
+            .unwrap();
+        executor.collect_cardano_events(&rx, &mut retry).unwrap();
+        assert_eq!(retry.len(), 1);
+
+        // A delayed discovery after the fresh scan must not win either.
+        for query in [39, 8] {
+            fixture
+                .path
+                .events_to_operational_data(TrackedEvents::cleared(
+                    original.events.clone(),
+                    TrackingId::new_packet_clearing(),
+                    height(query),
+                    true,
+                ))
+                .unwrap();
+        }
+        executor.collect_cardano_events(&rx, &mut retry).unwrap();
+        assert_eq!(
+            fixture.state.lock().unwrap().queries,
+            vec![(height(8), 1.into()), (height(39), 1.into())]
+        );
+        assert!(retry.is_empty());
+        assert_eq!(executor.dst_operational_data.len(), 1);
+        let ready = executor.dst_operational_data.pop_front().unwrap();
+        assert_eq!(ready.proofs_height, height(39));
+        assert_eq!(ready.batch.len(), 1);
+        assert_eq!(ready.batch[0].event_with_height.height, height(8));
+        drop(executor);
+        fixture.finish();
+    }
 }
 
 #[test]
