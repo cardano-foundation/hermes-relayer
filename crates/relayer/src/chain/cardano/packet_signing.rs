@@ -123,7 +123,7 @@ impl PacketRoots {
 
 pub(super) fn is_lane_operation(intent: &SigningIntent) -> bool {
     intent.operation == "PacketBatch"
-        || intent.operation == "CompactPacketBalances"
+        || intent.is_compaction()
         || intent.operation == "PacketAcknowledgementBatch"
         || intent.operation == "InitializePacketLanes"
         || intent.operation == "/ibc.applications.transfer.v1.MsgTransfer"
@@ -311,7 +311,7 @@ impl TransactionSigningPolicy {
             return self.validate_funded_intent(body, signer, intent, resolved, reject);
         }
         let redeemers = redeemers.ok_or_else(|| reject("missing packet redeemers".into()))?;
-        if intent.operation == "CompactPacketBalances" {
+        if intent.is_compaction() {
             return self
                 .validate_compaction(body, redeemers, signer, intent, resolved)
                 .map_err(reject);

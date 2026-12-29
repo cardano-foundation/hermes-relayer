@@ -94,7 +94,7 @@ pub(super) enum BatchStatus {
     Rebuild,
 }
 
-/// The signing node's clock for checking funded requests against the signed slots.
+/// The signing node's clock for checking transfer timeouts against the signed slots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactionClock {
     pub(super) system_start_ns: u64,
