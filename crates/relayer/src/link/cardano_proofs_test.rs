@@ -81,6 +81,8 @@ struct State {
     ack_queries: Vec<Vec<Sequence>>,
     channel_queries: usize,
     fail_acks: bool,
+    fail_next_packet_proof: bool,
+    pruned_through: u64,
     unavailable_proofs: bool,
     wrong_leaf: bool,
     discovery_fails: bool,
@@ -105,6 +107,8 @@ impl Default for State {
             ack_queries: vec![],
             channel_queries: 0,
             fail_acks: false,
+            fail_next_packet_proof: false,
+            pruned_through: 0,
             unavailable_proofs: false,
             wrong_leaf: false,
             discovery_fails: false,
@@ -229,6 +233,18 @@ fn runtime(
                     ..
                 } => {
                     state.queries.push((height, sequence));
+                    if height.revision_height() <= state.pruned_through {
+                        reply_to
+                            .send(Err(Error::query("pruned source state".into())))
+                            .unwrap();
+                        continue;
+                    }
+                    if std::mem::take(&mut state.fail_next_packet_proof) {
+                        reply_to
+                            .send(Err(Error::query("proof RPC unavailable".into())))
+                            .unwrap();
+                        continue;
+                    }
                     reply_to
                         .send(Ok(Proofs::new(
                             CommitmentProofBytes::try_from(MerkleProof {
@@ -912,5 +928,202 @@ fn acknowledgement_checks_are_bounded_per_snapshot_and_errors_are_retried() {
     fixture.state.lock().unwrap().fail_acks = false;
     assert_eq!(check().unwrap().acknowledgements.unwrap().len(), 65);
     assert_eq!(fixture.state.lock().unwrap().ack_queries.len(), 5);
+    fixture.finish();
+}
+
+#[test]
+fn discovery_queues_live_and_recovered_events_while_the_executor_waits() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    fixture.state.lock().unwrap().pause_header = Some((started_tx, release_rx));
+    executor
+        .dst_operational_data
+        .push_back(operation(1, 8, false, Duration::ZERO));
+    let waiting = thread::spawn(move || {
+        executor.execute_schedule().unwrap();
+        executor
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for n in [2, 2, 3] {
+        fixture
+            .path
+            .events_to_operational_data(operation(n, 10, false, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    assert_eq!(rx.len(), 3);
+    assert!(!fixture.path.has_pending_work());
+    assert!(fixture.state.lock().unwrap().packets.is_empty());
+    release_tx.send(()).unwrap();
+    let mut executor = waiting.join().unwrap();
+    executor
+        .collect_cardano_events(&rx, &mut VecDeque::new())
+        .unwrap();
+    executor.execute_schedule().unwrap();
+    assert!(rx.is_empty());
+    assert_eq!(fixture.state.lock().unwrap().packets.len(), 3);
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn queued_groups_share_initial_checks_and_preserve_individual_proof_heights() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let mut retry = VecDeque::new();
+    for (seq, h, ack) in [(1, 8, true), (1, 10, false), (2, 11, true), (2, 11, true)] {
+        fixture
+            .path
+            .events_to_operational_data(operation(seq, h, ack, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert!(retry.is_empty());
+    assert_eq!(executor.dst_operational_data.len(), 3);
+    {
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(
+            state.ack_queries,
+            vec![vec![Sequence::from(1), Sequence::from(2)]]
+        );
+        assert_eq!(
+            state.queries,
+            vec![
+                (height(8), 1.into()),
+                (height(10), 1.into()),
+                (height(11), 2.into())
+            ]
+        );
+    }
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn a_failed_initial_proof_is_retried_without_rediscovery() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let mut retry = VecDeque::new();
+    for seq in [1, 2] {
+        fixture
+            .path
+            .events_to_operational_data(operation(seq, 10, false, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    fixture.state.lock().unwrap().fail_next_packet_proof = true;
+    let result = executor.collect_cardano_events(&rx, &mut retry);
+    assert_eq!(retry.len(), 1);
+    result.unwrap();
+    assert!(rx.is_empty());
+    assert_eq!(executor.dst_operational_data.len(), 1);
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert!(retry.is_empty());
+    assert_eq!(executor.dst_operational_data.len(), 2);
+    assert_eq!(
+        fixture.state.lock().unwrap().queries,
+        vec![
+            (height(10), 1.into()),
+            (height(10), 2.into()),
+            (height(10), 1.into())
+        ]
+    );
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn recovery_replaces_a_pruned_retry_without_changing_the_event_height() {
+    for ack in [false, true] {
+        let mut fixture = Fixture::new();
+        let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+        let mut retry = VecDeque::new();
+        fixture.state.lock().unwrap().pruned_through = 8;
+        let original = operation(1, 8, ack, Duration::ZERO).into_events();
+        fixture
+            .path
+            .events_to_operational_data(original.clone())
+            .unwrap();
+        executor.collect_cardano_events(&rx, &mut retry).unwrap();
+        assert_eq!(retry.len(), 1);
+
+        // A delayed discovery after the fresh scan must not win either.
+        for query in [39, 8] {
+            fixture
+                .path
+                .events_to_operational_data(TrackedEvents::cleared(
+                    original.events.clone(),
+                    TrackingId::new_packet_clearing(),
+                    height(query),
+                    true,
+                ))
+                .unwrap();
+        }
+        executor.collect_cardano_events(&rx, &mut retry).unwrap();
+        assert_eq!(
+            fixture.state.lock().unwrap().queries,
+            vec![(height(8), 1.into()), (height(39), 1.into())]
+        );
+        assert!(retry.is_empty());
+        assert_eq!(executor.dst_operational_data.len(), 1);
+        let ready = executor.dst_operational_data.pop_front().unwrap();
+        assert_eq!(ready.proofs_height, height(39));
+        assert_eq!(ready.batch.len(), 1);
+        assert_eq!(ready.batch[0].event_with_height.height, height(8));
+        drop(executor);
+        fixture.finish();
+    }
+}
+
+#[test]
+fn failed_shared_acknowledgement_query_still_prepares_the_receive() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    let mut retry = VecDeque::new();
+    for (seq, ack) in [(1, true), (2, false)] {
+        fixture
+            .path
+            .events_to_operational_data(operation(seq, 10, ack, Duration::ZERO).into_events())
+            .unwrap();
+    }
+    fixture.state.lock().unwrap().fail_acks = true;
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(executor.dst_operational_data.len(), 1);
+    assert_eq!(
+        fixture.state.lock().unwrap().queries,
+        vec![(height(10), 2.into())]
+    );
+    fixture.state.lock().unwrap().fail_acks = false;
+    executor.collect_cardano_events(&rx, &mut retry).unwrap();
+    assert!(retry.is_empty());
+    assert_eq!(executor.dst_operational_data.len(), 2);
+    drop(executor);
+    fixture.finish();
+}
+
+#[test]
+fn discovery_stays_active_through_queue_handoff_and_retries() {
+    let mut fixture = Fixture::new();
+    let (mut executor, rx) = fixture.path.separate_cardano_discovery().unwrap().unwrap();
+    assert!(!fixture.path.cardano_executor_active());
+    fixture
+        .path
+        .events_to_operational_data(operation(1, 8, true, Duration::ZERO).into_events())
+        .unwrap();
+    assert!(fixture.path.cardano_executor_active());
+    executor
+        .collect_cardano_events(&rx, &mut VecDeque::new())
+        .unwrap();
+    assert!(rx.is_empty());
+    assert!(fixture.path.cardano_executor_active());
+    executor.finish_cardano_pass(false);
+    assert!(fixture.path.cardano_executor_active());
+    executor.execute_schedule().unwrap();
+    executor.finish_cardano_pass(true);
+    assert!(fixture.path.cardano_executor_active());
+    executor.finish_cardano_pass(false);
+    assert!(!fixture.path.cardano_executor_active());
+    drop(executor);
     fixture.finish();
 }

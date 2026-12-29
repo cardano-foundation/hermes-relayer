@@ -39,8 +39,9 @@ impl Display for OperationalDataTarget {
 
 /// A set of [`IbcEventWithHeight`]s that have an associated
 /// tracking number to ensure better observability.
+#[derive(Clone)]
 pub struct TrackedEvents {
-    events: Vec<IbcEventWithHeight>,
+    pub(super) events: Vec<IbcEventWithHeight>,
     pub(super) query_height: Option<Height>,
     tracking_id: TrackingId,
 }
