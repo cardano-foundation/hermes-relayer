@@ -1956,8 +1956,8 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         let mut draining = false;
         while let Some(od) = operations.next() {
             if collect_ready && self.unordered_channel() {
-                if let Some(retry_at) = od.lane_retry_at {
-                    draining = true;
+                if let Some((retry_at, reason)) = od.receive_retry {
+                    draining |= reason == crate::error::CardanoReceiveBarrier::LaneFull;
                     if Instant::now() < retry_at {
                         unprocessed.push_back(od);
                         continue;
@@ -2024,9 +2024,11 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
         while let Some(od) = ready.pop_front() {
             match self.relay_from_operational_data::<relay_sender::AsyncSender>(od.clone()) {
                 Ok(reply) => self.enqueue_pending_tx(reply, od),
-                Err(error) if self.unordered_channel() && error.full_cardano_lane().is_some() => {
+                Err(error)
+                    if self.unordered_channel() && error.deferred_cardano_receive().is_some() =>
+                {
                     let mut od = od;
-                    let (sequence, submitted) = error.full_cardano_lane().unwrap();
+                    let (reason, sequence, submitted) = error.deferred_cardano_receive().unwrap();
                     let Some(index) = od.batch.iter().position(|m| {
                         matches!(
                             &m.event_with_height.event, IbcEvent::SendPacket(send)
@@ -2042,12 +2044,12 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                     let blocked = suffix.remove(0);
                     let mut retry = od.clone();
                     retry.batch = vec![blocked];
-                    retry.lane_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                    retry.receive_retry = Some((Instant::now() + Duration::from_secs(30), reason));
                     unprocessed.push_back(retry);
                     if !suffix.is_empty() {
                         let mut next = od.clone();
                         next.batch = suffix;
-                        next.lane_retry_at = None;
+                        next.receive_retry = None;
                         ready.push_front(next);
                     }
                     if !od.batch.is_empty() && !submitted.is_empty() {
@@ -2058,13 +2060,14 @@ impl<ChainA: ChainHandle, ChainB: ChainHandle> RelayPath<ChainA, ChainB> {
                             od,
                         );
                     }
-                    if !draining {
+                    if !draining && reason == crate::error::CardanoReceiveBarrier::LaneFull {
                         draining = true;
                         cardano_proofs::prioritize_settlements(&mut ready);
                     }
                     info!(
                         sequence,
-                        "Deferring only the receive that needs a new Cardano balance entry"
+                        ?reason,
+                        "Deferring a Cardano receive before signing"
                     );
                 }
                 Err(error)

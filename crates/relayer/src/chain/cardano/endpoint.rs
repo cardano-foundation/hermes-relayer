@@ -468,7 +468,7 @@ fn validate_trace_registry_prelude(
 ) -> Result<(), Error> {
     if requested {
         return Err(Error::send_tx(
-            "Standalone trace-registry prelude is unsupported: the voucher policy requires an atomic receive".to_string(),
+            "Voucher registration must be paid for separately by the registrant".to_string(),
         ));
     }
     Ok(())
@@ -2066,9 +2066,13 @@ impl ChainEndpoint for CardanoChainEndpoint {
                     .await
                     .map_err(|error| match error.detail() {
                         // Preserve the inclusion receipts for the successful prefix.
-                        // A capacity failure only describes the next unsigned receive.
-                        crate::error::ErrorDetail::CardanoLaneFull(full) => {
-                            Error::cardano_lane_full(full.sequence, std::mem::take(&mut responses))
+                        // A deferral only describes the next unsigned receive.
+                        crate::error::ErrorDetail::CardanoReceiveDeferred(full) => {
+                            Error::cardano_receive_deferred(
+                                full.reason,
+                                full.sequence,
+                                std::mem::take(&mut responses),
+                            )
                         }
                         _ => error,
                     })?
@@ -4461,9 +4465,28 @@ where
                 continue;
             }
             Err(error) => {
+                if original.is_transfer_receive()
+                    && packet_build_error(
+                        &error,
+                        tonic::Code::FailedPrecondition,
+                        "VOUCHER_UNREGISTERED",
+                    )
+                {
+                    if let Some(sequence) = original.receive_sequence() {
+                        return Err(Error::cardano_receive_deferred(
+                            crate::error::CardanoReceiveBarrier::VoucherUnregistered,
+                            sequence,
+                            Vec::new(),
+                        ));
+                    }
+                }
                 if packet_build_error(&error, tonic::Code::FailedPrecondition, "PACKET_LANE_FULL") {
                     if let Some(sequence) = original.receive_sequence() {
-                        return Err(Error::cardano_lane_full(sequence, Vec::new()));
+                        return Err(Error::cardano_receive_deferred(
+                            crate::error::CardanoReceiveBarrier::LaneFull,
+                            sequence,
+                            Vec::new(),
+                        ));
                     }
                 }
                 return Err(Error::send_tx(format!(
@@ -4515,7 +4538,11 @@ where
                     let sequence = original
                         .receive_sequence()
                         .ok_or_else(|| Error::send_tx("expected receive".into()))?;
-                    return Err(Error::cardano_lane_full(sequence, Vec::new()));
+                    return Err(Error::cardano_receive_deferred(
+                        crate::error::CardanoReceiveBarrier::LaneFull,
+                        sequence,
+                        Vec::new(),
+                    ));
                 }
                 compacted = true;
                 original
@@ -4971,6 +4998,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unregistered_voucher_requires_a_structured_precondition_before_signing() {
+        let reason = r#"{"error":{"code":"VOUCHER_UNREGISTERED"}}"#;
+        for (status, expected) in [
+            (tonic::Status::failed_precondition(reason), true),
+            (tonic::Status::unavailable(reason), false),
+            (
+                tonic::Status::failed_precondition("VOUCHER_UNREGISTERED"),
+                false,
+            ),
+        ] {
+            let error = submit_packet_with_maintenance(
+                &receive_intent("transfer", 20),
+                || std::future::ready(Err(status.clone().into())),
+                |_, _| async { panic!("unexpected signing attempt") },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                matches!(error.detail(),crate::error::ErrorDetail::CardanoReceiveDeferred(e)
+                if e.sequence == 20 && e.reason == crate::error::CardanoReceiveBarrier::VoucherUnregistered),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn only_a_definite_pre_signing_capacity_failure_can_defer_a_receive() {
         let reason = r#"{"error":{"code":"PACKET_LANE_FULL"}}"#;
         for (status, expected) in [
@@ -4989,7 +5042,7 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(
-                matches!(error.detail(),crate::error::ErrorDetail::CardanoLaneFull(e) if e.sequence==20),
+                matches!(error.detail(),crate::error::ErrorDetail::CardanoReceiveDeferred(e) if e.sequence==20),
                 expected
             );
         }
@@ -5021,7 +5074,7 @@ mod tests {
             if repeated {
                 assert!(matches!(
                     result.unwrap_err().detail(),
-                    crate::error::ErrorDetail::CardanoLaneFull(_)
+                    crate::error::ErrorDetail::CardanoReceiveDeferred(_)
                 ));
                 assert_eq!(submissions, ["CompactPacketBalances"]);
             } else {
@@ -5231,7 +5284,7 @@ mod tests {
             validate_trace_registry_prelude(true, recv, singleton, 1, false, false)
                 .unwrap_err()
                 .to_string()
-                .contains("requires an atomic receive")
+                .contains("must be paid for separately")
         );
         for (message, kind, count, rebuild, completed) in [
             (update, singleton, 1, false, false),

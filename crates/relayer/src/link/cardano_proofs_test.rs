@@ -86,7 +86,7 @@ struct State {
     queries: Vec<(Height, Sequence)>,
     updates: Vec<Height>,
     packets: Vec<Vec<Any>>,
-    blocked: Option<u64>,
+    blocked: Option<(u64, crate::error::CardanoReceiveBarrier)>,
     remaining: Option<Duration>,
     delay_queries: Vec<Height>,
     pause_header: Option<(
@@ -304,7 +304,7 @@ fn runtime(
                     tracked_msgs,
                     reply_to,
                 } => {
-                    let blocked = state.blocked.filter(|&sequence| {
+                    let blocked = state.blocked.filter(|&(sequence, _)| {
                         tracked_msgs.msgs.iter().any(|msg| {
                             msg.type_url.ends_with("MsgRecvPacket")
                                 && ibc_proto::ibc::core::channel::v1::MsgRecvPacket::decode(
@@ -318,7 +318,8 @@ fn runtime(
                     state.packets.push(tracked_msgs.msgs);
                     reply_to
                         .send(match blocked {
-                            Some(sequence) => Err(Error::cardano_lane_full(
+                            Some((sequence, reason)) => Err(Error::cardano_receive_deferred(
+                                reason,
                                 sequence,
                                 vec![tendermint_rpc::endpoint::broadcast::tx_sync::Response {
                                     codespace: String::new(),
@@ -492,9 +493,26 @@ fn mixed_receives_and_acks_at_different_event_heights_share_one_update() {
 
 #[test]
 fn full_lane_keeps_only_the_unsigned_receive_and_drains_acks_before_the_suffix() {
+    check_deferred_receive(crate::error::CardanoReceiveBarrier::LaneFull, 2, 1);
+}
+
+#[test]
+fn unregistered_voucher_retries_without_delaying_the_following_receives() {
+    check_deferred_receive(
+        crate::error::CardanoReceiveBarrier::VoucherUnregistered,
+        1,
+        2,
+    );
+}
+
+fn check_deferred_receive(
+    reason: crate::error::CardanoReceiveBarrier,
+    receives: usize,
+    ack: usize,
+) {
     let mut f = Fixture::new();
     f.path.confirm_txes = true;
-    f.state.lock().unwrap().blocked = Some(20);
+    f.state.lock().unwrap().blocked = Some((20, reason));
     let mut batch = operation(19, 8, false, Duration::ZERO);
     for sequence in [20, 21, 36] {
         batch
@@ -523,8 +541,8 @@ fn full_lane_keeps_only_the_unsigned_receive_and_drains_acks_before_the_suffix()
     {
         let mut s = f.state.lock().unwrap();
         assert_eq!(s.packets.len(), 3);
-        assert!(s.packets[1][0].type_url.ends_with("MsgAcknowledgement"));
-        let sequences = s.packets[2]
+        assert!(s.packets[ack][0].type_url.ends_with("MsgAcknowledgement"));
+        let sequences = s.packets[receives]
             .iter()
             .map(|msg| {
                 ibc_proto::ibc::core::channel::v1::MsgRecvPacket::decode(msg.value.as_slice())
@@ -537,7 +555,7 @@ fn full_lane_keeps_only_the_unsigned_receive_and_drains_acks_before_the_suffix()
         assert_eq!(sequences, vec![21, 36]);
         s.blocked = None;
     }
-    item.lane_retry_at = Some(Instant::now());
+    item.receive_retry = Some((Instant::now(), reason));
     f.path.dst_operational_data.replace(queued);
     f.path.execute_schedule().unwrap();
     assert!(f.path.dst_operational_data.is_empty());

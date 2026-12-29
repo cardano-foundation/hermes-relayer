@@ -201,9 +201,10 @@ impl LinkError {
             .then_some(proof.height)
     }
 
-    pub(super) fn full_cardano_lane(
+    pub(super) fn deferred_cardano_receive(
         &self,
     ) -> Option<(
+        crate::error::CardanoReceiveBarrier,
         u64,
         &[tendermint_rpc::endpoint::broadcast::tx_sync::Response],
     )> {
@@ -211,8 +212,8 @@ impl LinkError {
             return None;
         };
         match &error.source {
-            crate::error::ErrorDetail::CardanoLaneFull(full) => {
-                Some((full.sequence, &full.submitted))
+            crate::error::ErrorDetail::CardanoReceiveDeferred(full) => {
+                Some((full.reason, full.sequence, &full.submitted))
             }
             _ => None,
         }

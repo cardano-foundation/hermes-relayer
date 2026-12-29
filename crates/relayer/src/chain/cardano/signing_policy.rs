@@ -879,7 +879,7 @@ impl TransactionSigningPolicy {
             match intent.operation.as_str() {
                 "HostStateHeartbeat" => (vec![], vec![], StateOutputKind::None, false),
                 "TraceRegistryPrelude" => return Err(
-                    "Standalone trace-registry prelude cannot satisfy the voucher policy; require an atomic receive".to_string()
+                    "The relayer must never fund voucher registration or accept a standalone trace-registry prelude".to_string()
                 ),
                 "/ibc.core.client.v1.MsgCreateClient" => (
                     vec!["mintclientstt"],
@@ -1396,6 +1396,18 @@ impl TransactionSigningPolicy {
             ));
         }
 
+        // A Gateway proposal must never charge this wallet for permanent CIP-68
+        // metadata, even if the Gateway mislabels the transaction.
+        if body.mint.iter().any(|mint| {
+            mint.iter().any(|(policy, assets)| {
+                policy.as_ref() == self.voucher_policy
+                    && assets
+                        .iter()
+                        .any(|(name, _)| name.starts_with(&CIP67_REFERENCE_NFT_LABEL))
+            })
+        }) {
+            return Err(reject("relayers cannot mint voucher reference NFTs".into()));
+        }
         if packet_signing::is_lane_operation(intent) {
             self.validate_packet_lanes(
                 body,
