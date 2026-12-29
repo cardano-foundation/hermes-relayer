@@ -37,12 +37,17 @@ impl Fixture {
             .unwrap();
         let signer = data["signer"].as_str().unwrap().to_string();
         let intent = if name == "consolidate" || name == "compact-receive" {
+            let timeout_timestamp = if name == "compact-receive" {
+                1_800_001_000_000_000_000
+            } else {
+                1_800_000_000_000_000_000
+            };
             let message = MsgRecvPacket {
                 packet: Some(super::super::generated::ibc::core::channel::v1::Packet {
                     sequence: if name=="compact-receive"{2}else{1}, source_port: "transfer".into(), source_channel: "channel-7".into(),
                     destination_port: "transfer".into(), destination_channel: "channel-0".into(),
                     data: serde_json::to_vec(&serde_json::json!({"denom": "transfer/channel-7/6c6f76656c616365", "amount": "12000000", "sender": "cosmos1sender", "receiver": signer, "memo": ""})).unwrap(),
-                    timeout_height: None, timeout_timestamp: 1800000000000000000,
+                    timeout_height: None, timeout_timestamp,
                 }), signer: signer.clone(), ..Default::default()
             };
             let original = SigningIntent::ibc(
@@ -137,7 +142,7 @@ impl Fixture {
                 regular: resolve("regular"),
                 collateral: resolve("collateral"),
                 // The emulator starts at Unix second 1_800_000_000 with one-second slots.
-                compaction_clock: (name == "compact-send").then(|| {
+                compaction_clock: name.starts_with("compact-").then(|| {
                     super::super::transaction_evaluator::CompactionClock {
                         system_start_ns: 1_800_000_000_000_000_000,
                         eras: vec![serde_json::json!({
@@ -641,6 +646,37 @@ fn compaction_is_bound_to_the_transfer_lane_and_funded_intent() {
         .references
         .retain(|id, _| Some(id.transaction_id) != saved);
     assert!(send.validate(&send.bytes).is_err());
+}
+
+#[test]
+fn compaction_requires_a_live_receive_through_the_validity_end() {
+    let mut f = Fixture::load("compact-receive");
+    let body = f.transaction().transaction_body;
+    let clock = f.resolved.compaction_clock.as_ref().unwrap();
+    let start = clock
+        .unix_ns(body.validity_interval_start.unwrap())
+        .unwrap();
+    let end = clock.unix_ns(body.ttl.unwrap()).unwrap();
+    for (timeout, accepted) in [
+        (1_800_000_000_000_000_000, false),
+        (0, false),
+        (start, false),
+        (end - 1, false),
+        (end, false),
+        (end + 1, true),
+    ] {
+        f.intent.packet.as_mut().unwrap().timeout_timestamp = timeout;
+        assert_eq!(f.validate(&f.bytes).is_ok(), accepted, "timeout {timeout}");
+    }
+    for (revision, height) in [(1, 0), (0, 1)] {
+        let packet = f.intent.packet.as_mut().unwrap();
+        packet.timeout_revision_number = revision;
+        packet.timeout_revision_height = height;
+        assert!(f.validate(&f.bytes).is_err());
+    }
+    let mut f = Fixture::load("compact-receive");
+    f.resolved.compaction_clock = None;
+    assert!(f.validate(&f.bytes).is_err());
 }
 
 #[test]

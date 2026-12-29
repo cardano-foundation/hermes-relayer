@@ -3962,8 +3962,12 @@ impl SigningIntent {
         Ok(intent)
     }
 
+    pub(super) fn is_compaction(&self) -> bool {
+        self.operation == "CompactPacketBalances"
+    }
+
     pub(super) fn is_funded_compaction(&self) -> bool {
-        self.operation == "CompactPacketBalances" && self.funded_intent.is_some()
+        self.is_compaction() && self.funded_intent.is_some()
     }
 
     pub fn packet_consolidation(original: &Self) -> Result<Self, Error> {

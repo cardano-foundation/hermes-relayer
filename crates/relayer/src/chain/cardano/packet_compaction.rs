@@ -60,10 +60,33 @@ impl TransactionSigningPolicy {
         intent: &SigningIntent,
         resolved: &ResolvedTransactionInputs,
     ) -> Result<(String, u64, Vec<u8>), String> {
+        let clock = resolved
+            .compaction_clock
+            .as_ref()
+            .ok_or("missing compaction clock")?;
+        let from = body
+            .validity_interval_start
+            .and_then(|s| clock.unix_ns(s))
+            .ok_or("unknown compaction validity start")?;
+        let to = body
+            .ttl
+            .and_then(|s| clock.unix_ns(s))
+            .ok_or("unknown compaction validity end")?;
+        if from >= to {
+            return Err("invalid compaction validity interval".into());
+        }
         if let Some(packet) = &intent.packet {
             let transfer = intent.transfer.as_ref().ok_or("missing transfer")?;
             if transfer.action != TransferAction::Receive || packet.destination_port != "transfer" {
                 return Err("expected transfer receive".into());
+            }
+            // Compaction does not execute the receive validator. Cardano
+            // requires a timestamp timeout and does not support height timeouts.
+            if packet.timeout_revision_number != 0
+                || packet.timeout_revision_height != 0
+                || packet.timeout_timestamp <= to
+            {
+                return Err("receive timeout incompatible with compaction".into());
             }
             let source = format!("{}/{}/", packet.source_port, packet.source_channel);
             let denom = transfer
@@ -109,20 +132,8 @@ impl TransactionSigningPolicy {
         let record = fields(&raw, 5, &channel)?;
         // The funded request is only referenced. Its spending validator
         // never runs, so independently enforce the send timeout window.
-        let clock = resolved
-            .compaction_clock
-            .as_ref()
-            .ok_or("missing compaction clock")?;
-        let from = body
-            .validity_interval_start
-            .and_then(|s| clock.unix_ns(s))
-            .ok_or("unknown compaction validity start")?;
-        let to = body
-            .ttl
-            .and_then(|s| clock.unix_ns(s))
-            .ok_or("unknown compaction validity end")?;
         let timeout = plutus_u64(&record[4]).ok_or("invalid funded request timeout")?;
-        if from >= to || timeout <= to || timeout - from > MAX_SEND_WINDOW_NS {
+        if timeout <= to || timeout - from > MAX_SEND_WINDOW_NS {
             return Err("funded request timeout outside the send window".into());
         }
         let payload = constructor_fields(&record[3], 0)
