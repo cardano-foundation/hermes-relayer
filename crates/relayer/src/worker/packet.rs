@@ -138,7 +138,7 @@ pub fn spawn_packet_worker<ChainA: ChainHandle, ChainB: ChainHandle>(
         )
     };
 
-    let discovery = link.lock().unwrap().a_to_b.separate_cardano_discovery();
+    let discovery = span.in_scope(|| link.lock().unwrap().a_to_b.separate_cardano_discovery());
     match discovery {
         Ok(Some((a_to_b, rx))) => {
             let mut executor = Link { a_to_b };
