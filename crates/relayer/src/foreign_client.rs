@@ -17,6 +17,7 @@ use tracing::{debug, error, info, instrument, trace, warn};
 
 use flex_error::define_error;
 use ibc_relayer_types::applications::ics28_ccv::msgs::ccv_misbehaviour::MsgSubmitIcsConsumerMisbehaviour;
+use ibc_relayer_types::clients::ics08_cardano_probabilistic::client_state::STORAGE_VERSION as CARDANO_STORAGE_VERSION;
 use ibc_relayer_types::core::ics02_client::client_state::ClientState;
 use ibc_relayer_types::core::ics02_client::client_type::ClientType;
 use ibc_relayer_types::core::ics02_client::error::Error as ClientError;
@@ -1072,7 +1073,7 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
             .latest_checkpoint_slot
             .checked_mul(state.slot_length_ns)
             .and_then(|offset| state.system_start_unix_ns.checked_add(offset));
-        if state.storage_version != 2
+        if state.storage_version != CARDANO_STORAGE_VERSION
             || state.latest_checkpoint_height.is_none()
             || state.latest_checkpoint_timestamp == 0
             || derived != Some(state.latest_checkpoint_timestamp)
@@ -3951,7 +3952,7 @@ mod tests {
     pub(super) fn checkpoint_test_client_state(exact_root_exists: bool) -> AnyClientState {
         let source_id = ChainId::from_string("cardano-0");
         AnyClientState::Probabilistic(ProbabilisticClientState {
-            storage_version: 2,
+            storage_version: 3,
             verification_generation: 0,
             checkpoint_reference: vec![],
             storage_namespace: vec![],
@@ -4239,7 +4240,7 @@ mod tests {
             operational_certificate_counter_history_start_height: Some(height(966).into()),
             active_slot_coefficient_numerator: 1,
             active_slot_coefficient_denominator: 20,
-            storage_version: 2,
+            storage_version: 3,
             verification_generation: 1,
             storage_namespace: vec![1; 32],
             checkpoint_reference: vec![2; 32],

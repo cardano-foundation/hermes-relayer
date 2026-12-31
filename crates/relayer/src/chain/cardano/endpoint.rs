@@ -5655,7 +5655,7 @@ mod tests {
             latest_checkpoint_settlement_credit: None,
             latest_checkpoint_pool_production: None,
             randomness_stabilisation_window_slots: 0,
-            storage_version: 2,
+            storage_version: 3,
             verification_generation: 0,
             checkpoint_reference: vec![],
             storage_namespace: vec![],

@@ -200,7 +200,7 @@ impl Harness {
                                 create.client_state.unwrap().value.as_slice(),
                             )
                             .unwrap();
-                            assert_eq!(raw.storage_version, 2);
+                            assert_eq!(raw.storage_version, 3);
                             assert!(raw.epoch_stake_distribution.is_empty());
                             let mut installed: ClientState = raw.try_into().unwrap();
                             installed.storage_namespace = vec![7; 32];
