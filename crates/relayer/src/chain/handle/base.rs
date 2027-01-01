@@ -247,10 +247,12 @@ impl ChainHandle for BaseChainHandle {
         &self,
         height: u64,
         sequence: u32,
+        commitment: Vec<u8>,
     ) -> Result<crate::chain::endpoint::ClientInitialization, Error> {
         self.send(|reply_to| ChainRequest::QueryClientInitialization {
             height,
             sequence,
+            commitment,
             reply_to,
         })
     }

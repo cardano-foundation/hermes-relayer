@@ -232,7 +232,7 @@ mod tests {
             relative_stake_denominator: 5,
         };
         let raw_state = raw::ClientState {
-            storage_version: 2,
+            storage_version: 3,
             verification_generation: 1,
             checkpoint_reference: vec![1; 32],
             storage_namespace: vec![2; 32],

@@ -3637,10 +3637,14 @@ impl ChainEndpoint for CardanoChainEndpoint {
         &self,
         height: u64,
         sequence: u32,
+        commitment: Vec<u8>,
     ) -> Result<crate::chain::endpoint::ClientInitialization, Error> {
         let response = self
             .rt
-            .block_on(self.gateway_client.query_new_client(height, sequence))
+            .block_on(
+                self.gateway_client
+                    .query_new_client(height, sequence, commitment),
+            )
             .map_err(|e| Error::query(format!("Gateway client initialization failed: {e}")))?;
         let convert = |value: prost_types::Any| ibc_proto::google::protobuf::Any {
             type_url: value.type_url,
@@ -3676,7 +3680,7 @@ impl ChainEndpoint for CardanoChainEndpoint {
             .rt
             .block_on(
                 self.gateway_client
-                    .query_new_client(height.revision_height(), 0),
+                    .query_new_client(height.revision_height(), 0, vec![]),
             )
             .map_err(|e| Error::query(format!("Gateway query_new_client failed: {e}")))?;
 
@@ -5655,7 +5659,7 @@ mod tests {
             latest_checkpoint_settlement_credit: None,
             latest_checkpoint_pool_production: None,
             randomness_stabilisation_window_slots: 0,
-            storage_version: 2,
+            storage_version: 3,
             verification_generation: 0,
             checkpoint_reference: vec![],
             storage_namespace: vec![],

@@ -17,6 +17,7 @@ use crate::Height;
 
 pub const PROBABILISTIC_CLIENT_STATE_TYPE_URL: &str =
     "/ibc.lightclients.probabilistic.v1.ClientState";
+pub const STORAGE_VERSION: u32 = 3;
 const MAX_SUPPORTED_KES_EVOLUTIONS: u64 = 64;
 
 type RawClientState = raw::ClientState;
@@ -105,10 +106,10 @@ impl TryFrom<RawClientState> for ClientState {
     type Error = Error;
 
     fn try_from(raw: RawClientState) -> Result<Self, Self::Error> {
-        if raw.storage_version != 2 {
+        if raw.storage_version != STORAGE_VERSION {
             return Err(Error::invalid_field(
                 "storage_version",
-                "only snapshot storage version 2 is supported".to_owned(),
+                format!("only snapshot storage version {STORAGE_VERSION} is supported"),
             ));
         }
         if raw.verification_generation == 0
@@ -531,7 +532,7 @@ mod tests {
 
     fn raw_client_state() -> RawClientState {
         RawClientState {
-            storage_version: 2,
+            storage_version: 3,
             verification_generation: 1,
             checkpoint_reference: vec![1; 32],
             storage_namespace: vec![2; 32],
@@ -569,7 +570,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_storage_formats() {
-        for version in [0, 1, 3] {
+        for version in [0, 1, 2, 4] {
             let mut raw = raw_client_state();
             raw.storage_version = version;
             assert!(ClientState::try_from(raw).is_err());

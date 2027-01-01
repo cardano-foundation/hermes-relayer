@@ -1,7 +1,7 @@
 //! Destination snapshot queries and resumable bounded observations. Public client
 //! records stay bounded, expansion happens only in this off-chain evidence builder.
 use bech32::{FromBase32, ToBase32};
-use ibc_relayer_types::clients::ics08_cardano_probabilistic::raw;
+use ibc_relayer_types::clients::ics08_cardano_probabilistic::{client_state::STORAGE_VERSION, raw};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -136,7 +136,7 @@ pub(crate) fn hydrate(
     reference: Vec<u8>,
     mut query: impl FnMut(raw::QueryVerificationRequest) -> Result<Vec<u8>, String>,
 ) -> Result<raw::ClientState, String> {
-    if client.storage_version != 2 {
+    if client.storage_version != STORAGE_VERSION {
         return Err("Unsupported probabilistic client storage format".into());
     }
     let raw = query(raw::QueryVerificationRequest {
@@ -487,6 +487,9 @@ pub(crate) fn submit(
 // The verifier accepts four blocks per message. Only consecutive block appends
 // can be planned ahead from the same committed session cursor.
 pub(crate) const BLOCKS_PER_APPEND: usize = 4;
+// The client requires a full stake batch except for the final remainder.
+// Snapshot queries still read at most 128 records.
+const STAKE_ROWS_PER_APPEND: usize = 1_792;
 const MAX_APPENDS_PER_TX: usize = 4;
 
 pub(crate) fn submit_batched(
@@ -515,11 +518,12 @@ pub(crate) fn submit_batched(
         };
         let mut chunks = Vec::new();
         let rows = number(&session, "RowsRead")? as usize;
-        if rows < (plan.rows.len() / 36) {
+        let total_rows = plan.rows.len() / 36;
+        if rows < total_rows {
+            let end = (rows + STAKE_ROWS_PER_APPEND).min(total_rows);
             chunk.operation = 2;
-            chunk.stake_rows =
-                plan.rows[rows * 36..std::cmp::min((rows + 128) * 36, plan.rows.len())].to_vec();
-            chunk.evidence_digest = plan.row_suffixes[rows + chunk.stake_rows.len() / 36].clone();
+            chunk.stake_rows = plan.rows[rows * 36..end * 36].to_vec();
+            chunk.evidence_digest = plan.row_suffixes[end].clone();
         } else if session.get("CreditReady").and_then(Value::as_bool) != Some(true) {
             chunk.operation = 3
         } else if !session.get("PendingBlock").is_none_or(Value::is_null) {
@@ -571,6 +575,21 @@ pub(crate) fn submit_batched(
         }
     }
     Err("Observation exceeded its bounded step count".into())
+}
+
+// Match bootstrapStepCommitment in the Cardano client. A fresh plan at
+// the same height can use different pages or a different final certificate.
+pub(crate) fn bootstrap_commitment(reference: &[u8], chunk: &raw::ObservationChunk) -> Vec<u8> {
+    Sha256::new()
+        .chain_update(b"cardano-ibc.initialization-step/v2\0")
+        .chain_update(reference)
+        .chain_update(chunk.sequence.to_be_bytes())
+        .chain_update(chunk.operation.to_be_bytes())
+        .chain_update((chunk.objects.len() as u32).to_be_bytes())
+        .chain_update(&chunk.objects)
+        .chain_update(&chunk.evidence_digest)
+        .finalize()
+        .to_vec()
 }
 
 pub(crate) fn decode_bytes(value: &Value, name: &str) -> Result<Vec<u8>, String> {
@@ -936,7 +955,7 @@ mod tests {
     #[test]
     fn retained_receipt_hydrates_every_page_without_a_height_index() {
         let client = raw::ClientState {
-            storage_version: 2,
+            storage_version: 3,
             verification_generation: 3,
             storage_namespace: vec![1; 32],
             current_epoch: 8,
@@ -979,7 +998,7 @@ mod tests {
     fn hydration_omits_aged_out_production_without_losing_later_pages() {
         for (epoch, expired_bitmap) in [(1487, 16), (1488, 0)] {
             let client = raw::ClientState {
-                storage_version: 2,
+                storage_version: 3,
                 current_epoch: epoch,
                 current_epoch_start_slot: 100,
                 current_epoch_end_slot_exclusive: 200,
@@ -1036,7 +1055,7 @@ mod tests {
     #[test]
     fn segment_commitments_match_go() {
         let client = raw::ClientState {
-            storage_version: 2,
+            storage_version: 3,
             current_epoch: 7,
             checkpoint_reference: vec![2; 32],
             storage_namespace: vec![1; 32],
@@ -1112,7 +1131,7 @@ mod tests {
     #[test]
     fn rejects_conflicting_or_misplaced_openings() {
         let client = raw::ClientState {
-            storage_version: 2,
+            storage_version: 3,
             checkpoint_reference: vec![2; 32],
             ..Default::default()
         };
@@ -1173,8 +1192,9 @@ mod tests {
 
     #[test]
     fn restart_resumes_after_imported_rows_and_finishes_body_before_next_block() {
-        check_resumed_rows(129, 1);
-        check_resumed_rows(5_376, 41);
+        check_resumed_rows(1_793, 1);
+        check_resumed_rows(3_584, 1);
+        check_resumed_rows(5_376, 2);
     }
 
     fn check_resumed_rows(rows: usize, remaining_batches: usize) {
@@ -1195,11 +1215,11 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            row_suffixes: vec![vec![1; 32]; rows + 1],
+            row_suffixes: (0..=rows).map(|i| hash(&i.to_be_bytes())).collect(),
             block_suffixes: vec![vec![2; 32]; 3],
         };
         let state = RefCell::new(
-            json!({"Sequence":4,"RowsRead":128,"CreditReady":false,"PendingBlock":null,"ProcessedBlocks":0,"Complete":false}),
+            json!({"Sequence":4,"RowsRead":1792,"CreditReady":false,"PendingBlock":null,"ProcessedBlocks":0,"Complete":false}),
         );
         let operations = RefCell::new(vec![]);
         let receipt = submit(
@@ -1224,9 +1244,9 @@ mod tests {
                 match chunk.operation {
                     2 => {
                         let cursor = state["RowsRead"].as_u64().unwrap() as usize;
-                        let count = (rows - cursor).min(128);
+                        let count = (rows - cursor).min(1_792);
                         assert_eq!(chunk.stake_rows.len(), count * 36);
-                        assert_eq!(chunk.evidence_digest, vec![1; 32]);
+                        assert_eq!(chunk.evidence_digest, hash(&(cursor + count).to_be_bytes()));
                         state["RowsRead"] = json!(cursor + count)
                     }
                     3 => state["CreditReady"] = json!(true),
@@ -1253,7 +1273,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(receipt, vec![7; 32]);
-        // The first 128 rows were committed before the restart.
+        // The first 1,792 rows were committed before the restart.
         let mut expected = vec![1];
         expected.extend(vec![2; remaining_batches]);
         expected.extend([3, 4, 4, 5, 4, 6]);

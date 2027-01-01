@@ -23,7 +23,7 @@ fn height(n: u64) -> Height {
 
 pub(super) fn cardano_client() -> AnyClientState {
     AnyClientState::Probabilistic(ProbabilisticClientState {
-        storage_version: 2,
+        storage_version: 3,
         verification_generation: 1,
         checkpoint_reference: vec![],
         storage_namespace: vec![],

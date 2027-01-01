@@ -37,7 +37,7 @@ impl Harness {
         else {
             unreachable!()
         };
-        client.storage_version = 2;
+        client.storage_version = 3;
         client.verification_generation = 1;
         client.checkpoint_reference = vec![1; 32];
         client.storage_namespace = vec![2; 32];
@@ -458,7 +458,7 @@ fn missing_checkpoint_timestamps_fail_without_querying_proof_state() {
     let h = Harness::new(false, true);
     {
         let mut state = h.state.lock().unwrap();
-        state.storage_version = 2;
+        state.storage_version = 3;
         state.latest_checkpoint_timestamp = 0;
         state.latest_checkpoint_slot = 0;
         state.latest_checkpoint_height = Some(state.latest_height);
