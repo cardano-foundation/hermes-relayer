@@ -214,8 +214,10 @@ impl<Handle: ChainHandle> ChainHandle for CachingChainHandle<Handle> {
         &self,
         height: u64,
         sequence: u32,
+        commitment: Vec<u8>,
     ) -> Result<crate::chain::endpoint::ClientInitialization, Error> {
-        self.inner().query_client_initialization(height, sequence)
+        self.inner()
+            .query_client_initialization(height, sequence, commitment)
     }
 
     fn query_probabilistic_verification(

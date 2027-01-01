@@ -577,6 +577,21 @@ pub(crate) fn submit_batched(
     Err("Observation exceeded its bounded step count".into())
 }
 
+// Match bootstrapStepCommitment in the Cardano client. A fresh plan at
+// the same height can use different pages or a different final certificate.
+pub(crate) fn bootstrap_commitment(reference: &[u8], chunk: &raw::ObservationChunk) -> Vec<u8> {
+    Sha256::new()
+        .chain_update(b"cardano-ibc.initialization-step/v2\0")
+        .chain_update(reference)
+        .chain_update(chunk.sequence.to_be_bytes())
+        .chain_update(chunk.operation.to_be_bytes())
+        .chain_update((chunk.objects.len() as u32).to_be_bytes())
+        .chain_update(&chunk.objects)
+        .chain_update(&chunk.evidence_digest)
+        .finalize()
+        .to_vec()
+}
+
 pub(crate) fn decode_bytes(value: &Value, name: &str) -> Result<Vec<u8>, String> {
     byte_field(value, name)
 }

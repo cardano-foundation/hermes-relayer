@@ -18,12 +18,27 @@ use std::sync::{
     Arc, Mutex,
 };
 
+fn bootstrap_chunk(sequence: u32) -> raw::ObservationChunk {
+    raw::ObservationChunk {
+        operation: if sequence == 1 { 10 } else { 11 },
+        sequence,
+        evidence_digest: vec![0; 32],
+        objects: vec![sequence as u8],
+        ..Default::default()
+    }
+}
+
+fn expected_import(sequence: u32) -> Vec<u8> {
+    crate::chain::cardano::staging::bootstrap_commitment(&[1; 32], &bootstrap_chunk(sequence))
+}
+
 struct Harness {
     source: BaseChainHandle,
     destination: BaseChainHandle,
     requests: Arc<Mutex<Vec<(u64, u32)>>>,
     interrupted: Arc<AtomicBool>,
     wrong_point: Arc<AtomicBool>,
+    wrong_import: Arc<AtomicBool>,
     committed: Arc<Mutex<u32>>,
     threads: Vec<thread::JoinHandle<()>>,
 }
@@ -63,6 +78,8 @@ impl Harness {
         let source = BaseChainHandle::new(client.chain_id.clone(), tx);
         let (calls, wrong, initial) = (requests.clone(), wrong_point.clone(), client.clone());
         let retained_consensus = consensus.clone();
+        let wrong_import = Arc::new(AtomicBool::new(false));
+        let corrupt = wrong_import.clone();
         let source_thread = thread::spawn(move || {
             for (_, request) in rx {
                 match request {
@@ -77,8 +94,14 @@ impl Harness {
                     ChainRequest::QueryClientInitialization {
                         height,
                         sequence,
+                        commitment,
                         reply_to,
                     } => {
+                        if sequence == 0 {
+                            assert!(commitment.is_empty());
+                        } else {
+                            assert_eq!(commitment, expected_import(sequence));
+                        }
                         assert_eq!(
                             height,
                             if sequence == 0 {
@@ -95,12 +118,12 @@ impl Harness {
                         let message = if sequence == 0 {
                             None
                         } else {
+                            let mut chunk = bootstrap_chunk(sequence);
+                            if corrupt.load(Ordering::SeqCst) {
+                                chunk.objects[0] ^= 1;
+                            }
                             let header = raw::ProbabilisticHeader {
-                                observation_chunk: Some(raw::ObservationChunk {
-                                    operation: if sequence == 1 { 10 } else { 11 },
-                                    sequence,
-                                    ..Default::default()
-                                }),
+                                observation_chunk: Some(chunk),
                                 ..Default::default()
                             };
                             Some(AnyHeader::Probabilistic(header.try_into().unwrap()))
@@ -178,9 +201,10 @@ impl Harness {
                             continue;
                         }
                         assert_eq!(request.kind, 11);
+                        let sequence = *cursor.lock().unwrap();
                         reply_to
                             .send(Ok(serde_json::to_vec(
-                                &serde_json::json!({"Sequence": *cursor.lock().unwrap()}),
+                                &serde_json::json!({"Sequence": sequence, "NextImportCommitment": expected_import(sequence + 1)}),
                             )
                             .unwrap()))
                             .unwrap();
@@ -253,6 +277,7 @@ impl Harness {
             requests,
             interrupted,
             wrong_point,
+            wrong_import,
             committed,
             threads: vec![source_thread, destination_thread],
         }
@@ -327,6 +352,15 @@ fn resumed_creation_rejects_a_different_initial_checkpoint() {
         .contains("different starting checkpoint"));
     assert_eq!(*harness.committed.lock().unwrap(), 1);
     harness.wrong_point.store(false, Ordering::SeqCst);
+    harness.wrong_import.store(true, Ordering::SeqCst);
+    assert!(harness
+        .client()
+        .complete_bootstrap()
+        .unwrap_err()
+        .to_string()
+        .contains("committed bootstrap plan"));
+    assert_eq!(*harness.committed.lock().unwrap(), 1);
+    harness.wrong_import.store(false, Ordering::SeqCst);
     harness.client().complete_bootstrap().unwrap();
     harness.close();
 }

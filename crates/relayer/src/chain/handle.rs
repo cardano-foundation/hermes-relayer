@@ -238,6 +238,7 @@ pub enum ChainRequest {
     QueryClientInitialization {
         height: u64,
         sequence: u32,
+        commitment: Vec<u8>,
         reply_to: ReplyTo<crate::chain::endpoint::ClientInitialization>,
     },
 
@@ -556,8 +557,9 @@ pub trait ChainHandle: Clone + Display + Send + Sync + Debug + 'static {
         &self,
         height: u64,
         sequence: u32,
+        commitment: Vec<u8>,
     ) -> Result<crate::chain::endpoint::ClientInitialization, Error> {
-        let _ = (height, sequence);
+        let _ = (height, sequence, commitment);
         Err(Error::query(
             "Source does not provide client initialization".to_owned(),
         ))

@@ -287,7 +287,7 @@ pub struct QueryUpgradedConsensusStateResponse {
     #[prost(message, optional, tag = "1")]
     pub upgraded_consensus_state: ::core::option::Option<::prost_types::Any>,
 }
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct QueryNewClientRequest {
     /// Initial height. Zero selects the current point after HostState creation.
     #[prost(uint64, tag = "1")]
@@ -295,6 +295,9 @@ pub struct QueryNewClientRequest {
     /// Zero requests creation records. Positive values request one bounded import.
     #[prost(uint32, tag = "2")]
     pub initialization_sequence: u32,
+    /// The pending client's commitment to this import. Empty for creation.
+    #[prost(bytes = "vec", tag = "3")]
+    pub initialization_commitment: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct QueryNewClientResponse {

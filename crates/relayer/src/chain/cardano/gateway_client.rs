@@ -651,10 +651,12 @@ impl GatewayClient {
         &self,
         height: u64,
         initialization_sequence: u32,
+        initialization_commitment: Vec<u8>,
     ) -> Result<super::generated::ibc::core::client::v1::QueryNewClientResponse, Error> {
         self.query_new_client_with_timeout(
             height,
             initialization_sequence,
+            initialization_commitment,
             std::time::Duration::from_secs(1800),
         )
         .await
@@ -664,6 +666,7 @@ impl GatewayClient {
         &self,
         height: u64,
         initialization_sequence: u32,
+        initialization_commitment: Vec<u8>,
         timeout: std::time::Duration,
     ) -> Result<super::generated::ibc::core::client::v1::QueryNewClientResponse, Error> {
         use super::generated::ibc::core::client::v1::{
@@ -674,6 +677,7 @@ impl GatewayClient {
         let mut request = tonic::Request::new(QueryNewClientRequest {
             height,
             initialization_sequence,
+            initialization_commitment,
         });
         request.set_timeout(timeout);
         let response = tokio::time::timeout(timeout, client.new_client(request))
@@ -3273,7 +3277,12 @@ mod tests {
         });
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            client.query_new_client_with_timeout(0, 0, std::time::Duration::from_millis(100)),
+            client.query_new_client_with_timeout(
+                0,
+                0,
+                vec![],
+                std::time::Duration::from_millis(100),
+            ),
         )
         .await
         .unwrap();

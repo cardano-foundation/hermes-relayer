@@ -729,7 +729,7 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
         if matches!(src_config, crate::config::ChainConfig::Cardano(_)) {
             let initial = self
                 .src_chain
-                .query_client_initialization(0, 0)
+                .query_client_initialization(0, 0, vec![])
                 .map_err(|e| {
                     ForeignClientError::checkpoint_update(self.dst_chain.id(), e.to_string())
                 })?;
@@ -2018,9 +2018,20 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
                 .map_err(|e| fail(e.to_string()))?
                 .checked_add(1)
                 .ok_or_else(|| fail("Initialization sequence overflow".into()))?;
+            let commitment =
+                staging::decode_bytes(&progress, "NextImportCommitment").map_err(fail)?;
+            if commitment.len() != 32 {
+                return Err(fail(
+                    "Missing or malformed bootstrap import commitment".into(),
+                ));
+            }
             let initial = self
                 .src_chain
-                .query_client_initialization(client.latest_height.revision_height(), sequence)
+                .query_client_initialization(
+                    client.latest_height.revision_height(),
+                    sequence,
+                    commitment.clone(),
+                )
                 .map_err(|e| fail(e.to_string()))?;
             let AnyClientState::Probabilistic(prepared) = initial.client_state else {
                 return Err(fail("Initial client has the wrong type".into()));
@@ -2043,6 +2054,13 @@ impl<DstChain: ChainHandle, SrcChain: ChainHandle> ForeignClient<DstChain, SrcCh
             if ![10, 11].contains(&chunk.operation) || chunk.sequence != sequence {
                 return Err(fail(
                     "Invalid client initialization operation or sequence".into(),
+                ));
+            }
+            if chunk.evidence_digest.len() != 32
+                || staging::bootstrap_commitment(&client.checkpoint_reference, &chunk) != commitment
+            {
+                return Err(fail(
+                    "Gateway import differs from the committed bootstrap plan".into(),
                 ));
             }
             self.send_observation_step(chunk)
