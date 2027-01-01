@@ -38,10 +38,6 @@ use crate::event::source::{EventBatch, EventSourceCmd, TxEventSourceCmd};
 pub type Result<T> = core::result::Result<T, Error>;
 
 trait EventSourceGateway: Send + Sync {
-    fn query_latest_height(
-        &self,
-    ) -> BoxFuture<'_, core::result::Result<Height, super::error::Error>>;
-
     fn query_events(
         &self,
         since_height: Height,
@@ -49,12 +45,6 @@ trait EventSourceGateway: Send + Sync {
 }
 
 impl EventSourceGateway for GatewayClient {
-    fn query_latest_height(
-        &self,
-    ) -> BoxFuture<'_, core::result::Result<Height, super::error::Error>> {
-        Box::pin(GatewayClient::query_latest_height(self))
-    }
-
     fn query_events(
         &self,
         since_height: Height,
@@ -92,8 +82,8 @@ pub struct CardanoEventSource {
     /// Tokio runtime
     rt: Arc<TokioRuntime>,
 
-    /// Last fetched block height
-    last_fetched_height: Height,
+    /// Unset until the Gateway reports an indexed event tip.
+    last_fetched_height: Option<Height>,
     next_page_since: Option<Height>,
 
     /// Gateway events already emitted while polling the replay overlap
@@ -159,11 +149,7 @@ impl CardanoEventSource {
             event_replay_window,
             event_bus,
             rx_cmd,
-            // Start at a valid (non-zero) height; `run()` will initialize this
-            // from the Gateway latest height and configured replay window.
-            last_fetched_height: Height::new(0, 1).map_err(|e| {
-                Error::collect_events_failed(format!("Failed to create initial height: {}", e))
-            })?,
+            last_fetched_height: None,
             next_page_since: None,
             seen_event_keys: BTreeSet::new(),
         };
@@ -179,24 +165,6 @@ impl CardanoEventSource {
         let rt = self.rt.clone();
 
         rt.block_on(async {
-            // Initialize the latest fetched height
-            if let Ok(latest_height) = self.fetch_latest_height().await {
-                match startup_replay_height(latest_height, self.event_replay_window) {
-                    Ok(replay_height) => {
-                        self.last_fetched_height = replay_height;
-                        self.next_page_since = Some(replay_height);
-                        debug!(
-                            latest_height = %latest_height,
-                            event_replay_window = self.event_replay_window,
-                            last_fetched_height = %self.last_fetched_height,
-                            "initialized Cardano event source replay cursor"
-                        );
-                    }
-                    Err(e) => error!("failed to initialize replay height: {e}"),
-                }
-            }
-
-            // Continuously run the event loop
             loop {
                 let before_step = Instant::now();
 
@@ -232,7 +200,18 @@ impl CardanoEventSource {
             return Ok(Next::Abort);
         }
 
-        let overlap_since = replay_height(self.last_fetched_height, self.event_replay_window)?;
+        let last_fetched_height = match self.last_fetched_height {
+            Some(height) => height,
+            None => {
+                let tip = self.fetch_event_tip().await?;
+                let start = startup_replay_height(tip, self.event_replay_window)?;
+                self.last_fetched_height = Some(start);
+                self.next_page_since = Some(start);
+                debug!(%tip, %start, "initialized Cardano event source replay cursor");
+                start
+            }
+        };
+        let overlap_since = replay_height(last_fetched_height, self.event_replay_window)?;
         let poll_since_height = self.next_page_since.unwrap_or(overlap_since);
 
         // Query Gateway for events since the replay cursor. The overlap handles Gateway
@@ -263,7 +242,7 @@ impl CardanoEventSource {
         }
 
         let overlap_start_height = poll_since_height.revision_height().saturating_add(1);
-        let new_start_height = self.last_fetched_height.revision_height().saturating_add(1);
+        let new_start_height = last_fetched_height.revision_height().saturating_add(1);
         let end_height = scanned_to_height.revision_height();
 
         self.seen_event_keys
@@ -316,13 +295,13 @@ impl CardanoEventSource {
                 "no new blocks, scanned to {}, current height: {}, last fetched: {}",
                 scanned_to_height,
                 current_height,
-                self.last_fetched_height
+                last_fetched_height
             );
         }
 
         // Gateway event queries are windowed; advance to the scanned height even when
         // the window has no IBC events so polling eventually catches later packets.
-        self.last_fetched_height = self.last_fetched_height.max(scanned_to_height);
+        self.last_fetched_height = Some(last_fetched_height.max(scanned_to_height));
         // Finish forward pagination before rewinding for delayed indexed events.
         self.next_page_since = (scanned_to_height < current_height).then_some(scanned_to_height);
 
@@ -362,14 +341,19 @@ impl CardanoEventSource {
         self.event_bus.broadcast(Arc::new(Ok(batch)));
     }
 
-    /// Fetch the current chain height from Gateway
-    async fn fetch_latest_height(&self) -> Result<Height> {
-        self.gateway_client
-            .query_latest_height()
+    async fn fetch_event_tip(&self) -> Result<Height> {
+        // Events returns the indexed tip without reading any blocks when the cursor
+        // is at or above it. LatestHeight can still be waiting for settlement.
+        let cursor = Height::new(0, u64::MAX).expect("nonzero event cursor");
+        let page = self
+            .gateway_client
+            .query_events(cursor)
             .await
             .map_err(|e| {
-                Error::collect_events_failed(format!("Failed to fetch latest height: {}", e))
-            })
+                Error::collect_events_failed(format!("Failed to fetch indexed event tip: {e}"))
+            })?;
+        Height::new(0, page.current_height)
+            .map_err(|e| Error::collect_events_failed(format!("Invalid indexed event tip: {e}")))
     }
 }
 
@@ -515,10 +499,6 @@ mod tests {
     }
 
     impl EventSourceGateway for ScriptedGateway {
-        fn query_latest_height(&self) -> BoxFuture<'_, core::result::Result<Height, CardanoError>> {
-            Box::pin(async { Ok(Height::new(0, 1).unwrap()) })
-        }
-
         fn query_events(
             &self,
             since_height: Height,
@@ -531,6 +511,54 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn event_source_retries_startup_before_reading_checkpointed_history() {
+        let gateway = Arc::new(ScriptedGateway {
+            responses: Mutex::new(VecDeque::new()),
+            requested_heights: Arc::new(Mutex::new(Vec::new())),
+        });
+        let rt = Arc::new(TokioRuntime::new().unwrap());
+        let (mut source, _commands) = CardanoEventSource::new_with_gateway(
+            chain_id(),
+            gateway.clone(),
+            Duration::ZERO,
+            1,
+            Arc::clone(&rt),
+        )
+        .unwrap();
+        let events = source.event_bus.subscribe();
+
+        // The first RPC fails. On recovery only block 42 is retained.
+        assert!(rt.block_on(source.step()).is_err());
+        assert!(source.last_fetched_height.is_none());
+        gateway.responses.lock().unwrap().extend([
+            QueryEventsResponse {
+                current_height: 42,
+                scanned_to_height: 42,
+                events: vec![],
+            },
+            QueryEventsResponse {
+                current_height: 42,
+                scanned_to_height: 42,
+                events: vec![block_with_send_packet()],
+            },
+        ]);
+        rt.block_on(source.step()).unwrap();
+
+        let tip_query = Height::new(0, u64::MAX).unwrap();
+        assert_eq!(
+            *gateway.requested_heights.lock().unwrap(),
+            vec![tip_query, tip_query, Height::new(0, 41).unwrap()]
+        );
+        let batch = events.try_recv().unwrap();
+        let batch = batch.as_ref().as_ref().unwrap();
+        assert_eq!(batch.height, Height::new(0, 42).unwrap());
+        assert!(batch
+            .events
+            .iter()
+            .any(|e| matches!(e.event, IbcEvent::SendPacket(_))));
     }
 
     #[test]
@@ -566,14 +594,14 @@ mod tests {
                 Arc::clone(&rt),
             )
             .unwrap();
-            source.last_fetched_height = Height::new(0, 1000).unwrap();
+            source.last_fetched_height = Some(Height::new(0, 1000).unwrap());
             rt.block_on(async {
                 for _ in 0..expected.len() {
                     source.step().await.unwrap();
                 }
             });
             assert_eq!(*requested_heights.lock().unwrap(), expected);
-            assert_eq!(source.last_fetched_height.revision_height(), 1200);
+            assert_eq!(source.last_fetched_height.unwrap().revision_height(), 1200);
             assert!(source.next_page_since.is_none());
         }
     }
@@ -690,12 +718,15 @@ mod tests {
             Arc::clone(&rt),
         )
         .unwrap();
-        source.last_fetched_height = Height::new(0, 41).unwrap();
+        source.last_fetched_height = Some(Height::new(0, 41).unwrap());
         let event_rx = source.event_bus.subscribe();
 
         rt.block_on(async {
             assert!(matches!(source.step().await.unwrap(), Next::Continue));
-            assert_eq!(source.last_fetched_height, Height::new(0, 43).unwrap());
+            assert_eq!(
+                source.last_fetched_height,
+                Some(Height::new(0, 43).unwrap())
+            );
 
             let block_42 = event_rx.try_recv().unwrap();
             let block_42 = block_42.as_ref().as_ref().unwrap();
@@ -706,7 +737,10 @@ mod tests {
                 .any(|event| matches!(event.event, IbcEvent::SendPacket(_))));
 
             assert!(matches!(source.step().await.unwrap(), Next::Continue));
-            assert_eq!(source.last_fetched_height, Height::new(0, 44).unwrap());
+            assert_eq!(
+                source.last_fetched_height,
+                Some(Height::new(0, 44).unwrap())
+            );
         });
 
         assert_eq!(
